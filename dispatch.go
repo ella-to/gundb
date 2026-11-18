@@ -207,6 +207,9 @@ func (db *DB) handleGet(p *peer, m *message) {
 		return
 	}
 	p.want(q.Soul)
+	if ms, ok := db.store.(*memoryStore); ok && !db.checksReads(p) && db.replyFromStore(p, m, ms) {
+		return
+	}
 	var n *Node
 	var err error
 	if fr, ok := db.store.(FieldReader); ok && q.Key != "" && q.KeyLex == nil {
@@ -236,6 +239,35 @@ func (db *DB) handleGet(p *peer, m *message) {
 		}
 	}
 	db.relayGet(p, m)
+}
+
+// replyFromStore answers the get m from the default store, encoding the
+// reply straight from the stored node instead of from a copy of it. It
+// reports false, having sent nothing, if handleGet must answer instead.
+// Only for peers with no read rules: CanRead must not run under the
+// store's lock, since it may read the DB itself.
+func (db *DB) replyFromStore(p *peer, m *message, ms *memoryStore) bool {
+	id := randomID(9)
+	bp := encodeBufs.Get().(*[]byte)
+	defer encodeBufs.Put(bp)
+	b := append((*bp)[:0], `{"#":`...)
+	b = append(js.AppendQuote(b, id), `,"@":`...)
+	b = append(js.AppendQuote(b, m.ID), `,"put":{`...)
+	b = append(js.AppendQuote(b, m.Get.Soul), ':')
+	b, fields := ms.appendNode(b, m.Get.Soul, m.Get)
+	if cap(b) <= maxPooledEncode {
+		*bp = b
+	}
+	switch {
+	case fields < 0:
+		return false
+	case fields == 0:
+		db.relayGet(p, m)
+		return true
+	}
+	db.dup.track(id, nil)
+	p.send(bytes.Clone(append(b, "}}"...)))
+	return true
 }
 
 // nodeChunk is how many fields of a node one message carries at most: a

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"ella.to/gundb/internal/js"
 	"ella.to/gundb/internal/soulindex"
 )
 
@@ -190,4 +191,74 @@ func (s *memoryStore) HasLive(_ context.Context, soul string, skip []string) (bo
 	defer sh.mu.RUnlock()
 	n, ok := sh.nodes[soul]
 	return ok && HasLiveField(n, skip), nil
+}
+
+// appendNode appends the wire form of the stored fields of soul that q
+// asks for, straight from the store: no copy of the node is made. It
+// returns how many fields it wrote, 0 if the node is not stored or has
+// none that match, and -1 with b unchanged if the caller must read the
+// node instead: it has more than nodeChunk fields (to be sent in chunks),
+// or a value that does not encode.
+func (s *memoryStore) appendNode(b []byte, soul string, q *getQuery) ([]byte, int) {
+	sh := s.shard(soul)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	n := sh.nodes[soul]
+	if n == nil {
+		return b, 0
+	}
+	start := len(b)
+	if q.Key != "" && q.KeyLex == nil { // one field: no need to look at the rest
+		v, ok := n.Fields[q.Key]
+		if !ok {
+			return b, 0
+		}
+		b = append(b, `{"_":{"#":`...)
+		b = js.AppendQuote(b, soul)
+		b = append(b, `,">":{`...)
+		b = append(js.AppendQuote(b, q.Key), ':')
+		b = append(js.AppendNumber(b, n.States[q.Key]), "}},"...)
+		b = append(js.AppendQuote(b, q.Key), ':')
+		b, err := appendValue(b, v)
+		if err != nil {
+			return b[:start], -1
+		}
+		return append(b, '}'), 1
+	}
+	if len(n.Fields) > nodeChunk {
+		return b, -1
+	}
+	// The states go straight into b, the values into vals, appended after:
+	// one pass over the fields.
+	vp := encodeBufs.Get().(*[]byte)
+	defer encodeBufs.Put(vp)
+	vals := (*vp)[:0]
+	b = append(b, `{"_":{"#":`...)
+	b = js.AppendQuote(b, soul)
+	b = append(b, `,">":{`...)
+	fields := 0
+	for k, v := range n.Fields {
+		if !q.match(k) {
+			continue
+		}
+		if fields > 0 {
+			b = append(b, ',')
+		}
+		fields++
+		b = append(js.AppendQuote(b, k), ':')
+		b = js.AppendNumber(b, n.States[k])
+		vals = append(js.AppendQuote(append(vals, ','), k), ':')
+		var err error
+		if vals, err = appendValue(vals, v); err != nil {
+			return b[:start], -1
+		}
+	}
+	if cap(vals) <= maxPooledEncode {
+		*vp = vals
+	}
+	if fields == 0 {
+		return b[:start], 0
+	}
+	b = append(append(append(b, "}}"...), vals...), '}')
+	return b, fields
 }
