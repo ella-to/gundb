@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
@@ -499,8 +501,12 @@ func (r *reader) build(g graph, soul string, obj map[string]any, state float64) 
 }
 
 // toTree turns any Go value into plain JSON data via encoding/json, so json
-// tags, omitempty and custom marshalers all apply. Numbers stay json.Number,
-// or float64 for values that were plain already (see plainTree).
+// tags, omitempty and custom marshalers all apply. Numbers come back as
+// float64.
+//
+// The JSON is decoded with encoding/json/v2, which builds an any twice as
+// fast; it parses numbers as encoding/json does, and accepts what it
+// accepts (duplicate names, invalid UTF-8 from a custom marshaler).
 func toTree(v any) (any, error) {
 	if t, ok := plainTree(v, 0); ok {
 		return t, nil
@@ -509,10 +515,8 @@ func toTree(v any) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gundb: %w", err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
 	var out any
-	if err := dec.Decode(&out); err != nil {
+	if err := jsonv2.Unmarshal(b, &out, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true)); err != nil {
 		return nil, fmt.Errorf("gundb: %w", err)
 	}
 	return out, nil
