@@ -339,6 +339,35 @@ func BenchmarkCheckSEA(b *testing.B) {
 	}
 }
 
+// BenchmarkGetNode is a relay answering a get for a whole small node: five
+// fields of 100 bytes, like the load test reads.
+func BenchmarkGetNode(b *testing.B) {
+	db := New()
+	defer db.Close()
+	fields := map[string]any{}
+	for i := range 5 {
+		fields["f"+strconv.Itoa(i)] = strings.Repeat("x", 100)
+	}
+	if err := db.Get("user1").Put(context.Background(), fields); err != nil {
+		b.Fatal(err)
+	}
+	conn := &discardConn{*newFakeConn(false)}
+	ctx, cancel := context.WithCancel(db.ctx)
+	defer cancel()
+	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+	go p.writeLoop()
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		i++
+		msgs, err := readFrame([]byte(`{"#":"g` + strconv.Itoa(i) + `","get":{"#":"user1"}}`))
+		if err != nil {
+			b.Fatal(err)
+		}
+		db.handle(p, &msgs[0])
+	}
+}
+
 // BenchmarkGetFieldLargeNode is a relay answering a get for one field of a
 // node with n fields.
 func BenchmarkGetFieldLargeNode(b *testing.B) {
