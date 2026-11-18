@@ -22,6 +22,7 @@ func routePeer(t *testing.T, db *DB, dialled bool) (*peer, *fakeConn) {
 		o := &outbound{url: "ws://upstream", mode: PeerBoth, live: p}
 		p.origin = o
 		db.outbound = append(db.outbound, o)
+		db.linksChangedLocked()
 	}
 	db.addPeerLocked(p)
 	db.peersMu.Unlock()

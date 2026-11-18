@@ -90,6 +90,7 @@ func (db *DB) run(rules context.Context, conn transport.Conn, o *outbound) {
 	var queued [][]byte
 	if o != nil {
 		o.live, o.trying, queued, o.queue = p, false, o.queue, nil
+		db.linksChangedLocked()
 	}
 	db.signalLocked()
 	db.peersMu.Unlock()
@@ -125,6 +126,7 @@ func (db *DB) run(rules context.Context, conn transport.Conn, o *outbound) {
 	db.removePeerLocked(p)
 	if o != nil && o.live == p {
 		o.live = nil
+		db.linksChangedLocked()
 	}
 	db.signalLocked()
 	db.peersMu.Unlock()
@@ -528,9 +530,45 @@ func (db *DB) recipients(g graph) []*peer {
 	return slices.Collect(maps.Keys(set))
 }
 
+// links is what every write needs to know about the peers this DB dialled,
+// read without a lock: a snapshot, replaced under peersMu whenever one of
+// them connects, leaves or is added (see linksChangedLocked).
+type links struct {
+	read, write []*peer // connected, by direction; capped, so append copies
+	away        bool    // one we write to is disconnected: see queueForAway
+}
+
+// linksChangedLocked rebuilds db.links. Callers hold peersMu.
+func (db *DB) linksChangedLocked() {
+	l := &links{}
+	for _, o := range db.outbound {
+		switch {
+		case o.live != nil:
+			if o.flows(PeerRead) {
+				l.read = append(l.read, o.live)
+			}
+			if o.flows(PeerWrite) {
+				l.write = append(l.write, o.live)
+			}
+		case !o.self && o.flows(PeerWrite):
+			l.away = true
+		}
+	}
+	l.read, l.write = slices.Clip(l.read), slices.Clip(l.write)
+	db.links.Store(l)
+}
+
 // upstream returns the connected peers this DB dialled that take part in
-// way.
+// way. The caller must not change the slice's elements; appending is fine.
 func (db *DB) upstream(way PeerMode) []*peer {
+	if l := db.links.Load(); l != nil {
+		switch way {
+		case PeerRead:
+			return l.read
+		case PeerWrite:
+			return l.write
+		}
+	}
 	db.peersMu.Lock()
 	defer db.peersMu.Unlock()
 	var out []*peer
@@ -551,6 +589,9 @@ func has(s map[*peer]struct{}, p *peer) bool {
 // write to that are disconnected, so they get it when they are back, as
 // they get our own writes. A backup that restarts misses nothing.
 func (db *DB) queueForAway(raw []byte) {
+	if l := db.links.Load(); l != nil && !l.away {
+		return // the usual case: none away, no lock
+	}
 	db.peersMu.Lock()
 	defer db.peersMu.Unlock()
 	for _, o := range db.outbound {

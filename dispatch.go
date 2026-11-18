@@ -48,6 +48,7 @@ func (db *DB) handleIn(p *peer, m *message, f *frameSync) {
 		db.peersMu.Lock()
 		if p.origin != nil {
 			p.origin.self = true
+			db.linksChangedLocked()
 		}
 		db.peersMu.Unlock()
 		p.close()

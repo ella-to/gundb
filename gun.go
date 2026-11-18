@@ -161,6 +161,7 @@ type DB struct {
 	reading  int // connected peers we read from
 	writing  int // connected peers we write to
 	outbound []*outbound
+	links    atomic.Pointer[links] // see linksChangedLocked
 	changed  chan struct{} // closed and replaced whenever connectivity changes
 
 	reqMu   sync.Mutex
@@ -269,6 +270,7 @@ func New(opts ...Options) *DB {
 			db.log.Warn("gundb: quota: cannot count stored data", "err", err)
 		}
 	}
+	db.links.Store(&links{})
 	db.wg.Go(db.sweepInterest)
 	for _, url := range o.Peers {
 		db.Connect(url)
@@ -323,6 +325,7 @@ func (db *DB) Connect(url string) {
 	o := &outbound{url: url, mode: mode, trying: true}
 	db.peersMu.Lock()
 	db.outbound = append(db.outbound, o)
+	db.linksChangedLocked()
 	db.peersMu.Unlock()
 	db.wg.Go(func() { db.dialLoop(o) })
 }
