@@ -32,6 +32,7 @@ type peer struct {
 	// inFrame is set while the read loop handles a frame: what is queued
 	// meanwhile wakes no one, the read loop sends it after (flushOwn).
 	inFrame atomic.Bool
+	pinging atomic.Bool // a ping is waiting for its pong
 
 	wmu      sync.Mutex  // held while a frame is written to conn
 	wbuf     []byte      // the buffer batches are joined in; under wmu
@@ -108,9 +109,6 @@ func (db *DB) run(rules context.Context, conn transport.Conn, o *outbound) {
 	}
 
 	go p.writeLoop()
-	if pinger, ok := conn.(transport.Pinger); ok {
-		go p.keepAlive(pinger)
-	}
 	if o == nil {
 		// Like mesh.hi in the reference, the accepting side opens the DAM handshake.
 		db.reply(p, &message{Dam: "?", PID: db.pid})
@@ -179,31 +177,28 @@ func (p *peer) info() PeerInfo {
 	return info
 }
 
-// keepAlive pings the peer every heartbeat and closes the connection
-// if no pong comes back in time. Heartbeat frames alone cannot do
-// this: a write to a vanished peer still succeeds into the OS buffer, and
-// browser GUN clients send no heartbeats to watch for. Every browser and
-// the ws package of Node answer pings on their own.
-func (p *peer) keepAlive(pinger transport.Pinger) {
-	t := time.NewTicker(p.db.beat)
-	defer t.Stop()
-	for {
-		select {
-		case <-p.ctx.Done():
-			return
-		case <-t.C:
-		}
+// ping checks, from its own short-lived goroutine, that the peer still
+// answers, and closes the connection if no pong comes back in time.
+// Heartbeat frames alone cannot do this: a write to a vanished peer still
+// succeeds into the OS buffer, and browser GUN clients send no heartbeats
+// to watch for. Every browser and the ws package of Node answer pings on
+// their own. The write loop calls it every heartbeat; no second ping
+// starts while one waits.
+func (p *peer) ping() {
+	pinger, ok := p.conn.(transport.Pinger)
+	if !ok || p.pinging.Swap(true) {
+		return
+	}
+	go func() {
+		defer p.pinging.Store(false)
 		ctx, cancel := context.WithTimeout(p.ctx, p.db.pong)
 		err := pinger.Ping(ctx)
 		cancel()
-		if err != nil {
-			if p.ctx.Err() == nil {
-				p.db.log.Debug("gundb: peer stopped answering", "peer", p.conn.RemoteAddr(), "err", err)
-				p.close()
-			}
-			return
+		if err != nil && p.ctx.Err() == nil {
+			p.db.log.Debug("gundb: peer stopped answering", "peer", p.conn.RemoteAddr(), "err", err)
+			p.close()
 		}
-	}
+	}()
 }
 
 // readLoop reads frames until the connection closes. Recv and Send get a
@@ -248,6 +243,7 @@ func (p *peer) writeLoop() {
 		case <-p.ctx.Done():
 			return
 		case <-t.C:
+			p.ping()
 			p.wmu.Lock()
 			p.outMu.Lock()
 			if len(p.out) == 0 {
