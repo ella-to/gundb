@@ -1,6 +1,7 @@
 package gundb
 
 import (
+	"runtime"
 	"testing"
 	"time"
 )
@@ -72,4 +73,34 @@ func TestDupGenerations(t *testing.T) {
 	if held := d.held(); held != 3 {
 		t.Fatalf("holding %d IDs, want 3 (x, y, z)", held)
 	}
+}
+
+// BenchmarkDupMemory reports the heap each tracked message ID takes, and
+// how long the garbage collector takes to mark a table of a million.
+func BenchmarkDupMemory(b *testing.B) {
+	const n = 1_000_000
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = randomID(9)
+	}
+	p := &peer{}
+	var bytes, gc float64
+	for b.Loop() {
+		d := newDup(time.Hour)
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for _, id := range ids {
+			d.track(id, p)
+		}
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		bytes += float64(after.HeapAlloc - before.HeapAlloc)
+		start := time.Now()
+		runtime.GC()
+		gc += float64(time.Since(start).Nanoseconds())
+		runtime.KeepAlive(d)
+	}
+	b.ReportMetric(bytes/float64(b.N)/n, "B/id")
+	b.ReportMetric(gc/float64(b.N)/1e6, "ms/gc")
 }
