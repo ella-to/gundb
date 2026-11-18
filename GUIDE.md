@@ -1240,9 +1240,7 @@ The token travels with the WebSocket upgrade request.
 ```go
 db := gundb.New(gundb.Options{
 	Peers: []string{"wss://example.com/gun"},
-	Dialer: ws.Dialer{Options: &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + token}},
-	}},
+	Dialer: ws.Dialer{Header: http.Header{"Authorization": {"Bearer " + token}}},
 })
 ```
 

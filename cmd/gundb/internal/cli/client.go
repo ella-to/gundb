@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/coder/websocket"
 	ucli "github.com/urfave/cli/v3"
 
 	"ella.to/gundb"
@@ -39,7 +38,7 @@ type dialer struct {
 }
 
 func (d *dialer) Dial(ctx context.Context, addr string) (transport.Conn, error) {
-	c, resp, err := websocket.Dial(ctx, wsURL(addr), &websocket.DialOptions{HTTPHeader: d.header})
+	c, resp, err := ws.Dialer{Header: d.header}.DialHTTP(ctx, addr)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, err // given up on, not refused: nothing to report
@@ -53,30 +52,19 @@ func (d *dialer) Dial(ctx context.Context, addr string) (transport.Conn, error) 
 		}
 		return nil, err
 	}
-	c.SetReadLimit(64 << 20)
 	d.mu.Lock()
 	d.last = nil
 	d.mu.Unlock()
 	if d.onOK != nil {
 		d.onOK(addr)
 	}
-	return ws.NewConn(c, addr), nil
+	return c, nil
 }
 
 func (d *dialer) lastErr() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.last
-}
-
-func wsURL(addr string) string {
-	if rest, ok := strings.CutPrefix(addr, "http://"); ok {
-		return "ws://" + rest
-	}
-	if rest, ok := strings.CutPrefix(addr, "https://"); ok {
-		return "wss://" + rest
-	}
-	return addr
 }
 
 // explainDial says why dialling addr failed, in words.
