@@ -317,6 +317,16 @@ type phase struct {
 
 func (p phase) rate() float64 { return float64(p.ops) / p.secs }
 
+// cpuPerOp is the relay CPU time per operation, in µs: the number to
+// compare between builds when the load generator, not the relay, is the
+// limit.
+func (p phase) cpuPerOp() float64 {
+	if p.ops == 0 {
+		return 0
+	}
+	return p.cpu * 1e6 / p.rate()
+}
+
 func (p phase) pct(q float64) time.Duration {
 	if len(p.lat) == 0 {
 		return 0
@@ -482,9 +492,9 @@ func run(n int) result {
 	report("read", res.read, int64(5**size))
 
 	res.fanout = fanout(r, us, writer[0], &sent, &recv)
-	fmt.Printf("fanout   %d updates/s to %d subscribers: %.0f deliveries/s, %d missed, latency p50 %s p99 %s max %s, relay CPU %.1f cores\n\n",
+	fmt.Printf("fanout   %d updates/s to %d subscribers: %.0f deliveries/s, %d missed, latency p50 %s p99 %s max %s, relay CPU %.2f cores (%.2f µs per delivery)\n\n",
 		*rate, n, res.fanout.rate(), res.fanout.errs, ms(res.fanout.pct(.5)), ms(res.fanout.pct(.99)),
-		ms(res.fanout.pct(1)), res.fanout.cpu)
+		ms(res.fanout.pct(1)), res.fanout.cpu, res.fanout.cpuPerOp())
 
 	for _, u := range append(us, writer...) {
 		u.conn.Close()
@@ -493,9 +503,9 @@ func run(n int) result {
 }
 
 func report(name string, p phase, payload int64) {
-	fmt.Printf("%-8s %.0f ops/s (%s/s of values), %d errors, latency p50 %s p95 %s p99 %s max %s, relay CPU %.1f cores, wire in/out %s/s / %s/s\n",
+	fmt.Printf("%-8s %.0f ops/s (%s/s of values), %d errors, latency p50 %s p95 %s p99 %s max %s, relay CPU %.2f cores (%.2f µs per op), wire in/out %s/s / %s/s\n",
 		name, p.rate(), mib(uint64(p.rate()*float64(payload))), p.errs,
-		ms(p.pct(.5)), ms(p.pct(.95)), ms(p.pct(.99)), ms(p.pct(1)), p.cpu,
+		ms(p.pct(.5)), ms(p.pct(.95)), ms(p.pct(.99)), ms(p.pct(1)), p.cpu, p.cpuPerOp(),
 		mib(uint64(float64(p.sent)/p.secs)), mib(uint64(float64(p.recv)/p.secs)))
 }
 
