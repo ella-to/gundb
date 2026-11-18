@@ -28,7 +28,9 @@ type Conn interface {
 	Recv(ctx context.Context) ([]byte, error)
 
 	// Close terminates the connection. Calling Close more than once is
-	// allowed; subsequent calls return ErrClosed.
+	// allowed; subsequent calls return ErrClosed. Close must unblock a
+	// pending Recv and Send: gundb passes them a context that is never
+	// cancelled and interrupts them only by closing the connection.
 	Close() error
 
 	// RemoteAddr returns a human-readable identifier for the remote peer
@@ -42,6 +44,13 @@ type Conn interface {
 type Pinger interface {
 	// Ping blocks until the remote answers or ctx is done.
 	Ping(ctx context.Context) error
+}
+
+// Aborter is implemented by a Conn that can drop the connection at once,
+// without a closing handshake. gundb prefers Abort to Close when it drops
+// a peer. Like Close, Abort must unblock a pending Recv and Send.
+type Aborter interface {
+	Abort() error
 }
 
 // Dialer establishes a Conn to a remote address (URL for WebSocket, etc.).

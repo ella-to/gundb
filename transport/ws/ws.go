@@ -164,6 +164,14 @@ func (c *Conn) Close() error {
 	return err
 }
 
+// Abort drops the connection at once, without the closing handshake that
+// Close waits for (up to 5 seconds).
+func (c *Conn) Abort() error {
+	err := transport.ErrClosed
+	c.once.Do(func() { err = c.ws.CloseNow() })
+	return err
+}
+
 // RemoteAddr returns the dialled URL or the client's network address.
 func (c *Conn) RemoteAddr() string { return c.remote }
 

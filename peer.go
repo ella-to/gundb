@@ -70,9 +70,11 @@ func (db *DB) run(rules context.Context, conn transport.Conn, o *outbound) {
 		rules = context.Background()
 	}
 	ctx, cancel := context.WithCancel(db.ctx)
-	defer context.AfterFunc(rules, cancel)()
 	p := &peer{db: db, conn: conn, origin: o, rules: rules, id: randomID(16), outWake: make(chan struct{}, 1), ctx: ctx, cancel: cancel,
 		handshake: make(chan struct{}), wants: map[string]bool{}}
+	// Closing the peer is the only way its reads and writes are
+	// interrupted: they are given no context to cancel (see readLoop).
+	defer context.AfterFunc(rules, p.close)()
 
 	db.peersMu.Lock()
 	if db.ctx.Err() != nil {
@@ -190,9 +192,14 @@ func (p *peer) keepAlive(pinger transport.Pinger) {
 	}
 }
 
+// readLoop reads frames until the connection closes. Recv and Send get a
+// context that is never cancelled: the WebSocket library registers a
+// callback on the context of every read and write, which for a
+// cancellable context locks its parent and edits its children twice per
+// message. Closing the connection (p.close) is what interrupts them.
 func (p *peer) readLoop() {
 	for {
-		frame, err := p.conn.Recv(p.ctx)
+		frame, err := p.conn.Recv(context.Background())
 		if err != nil {
 			if !transport.IsClosed(err) && p.ctx.Err() == nil {
 				p.db.log.Debug("gundb: read failed", "peer", p.conn.RemoteAddr(), "err", err)
@@ -216,11 +223,9 @@ func (p *peer) readLoop() {
 func (p *peer) writeLoop() {
 	t := time.NewTicker(p.db.beat)
 	defer t.Stop()
-	// One context for every send, cancelled by a timer if a send takes too
+	// One timer for every send, which closes the peer if a send takes too
 	// long: no context and timer to allocate per frame.
-	ctx, cancel := context.WithCancel(p.ctx)
-	defer cancel()
-	deadline := time.AfterFunc(sendTimeout, cancel)
+	deadline := time.AfterFunc(sendTimeout, p.close)
 	deadline.Stop()
 	defer deadline.Stop()
 	// A batch is joined into one buffer, reused from frame to frame: Send
@@ -255,7 +260,7 @@ func (p *peer) writeLoop() {
 			}
 		}
 		deadline.Reset(sendTimeout)
-		err := p.conn.Send(ctx, frame)
+		err := p.conn.Send(context.Background(), frame)
 		if !deadline.Stop() { // the timer fired: the send took too long
 			err = context.DeadlineExceeded
 		}
@@ -328,8 +333,14 @@ func (p *peer) next() [][]byte {
 	return batch
 }
 
+// close drops the connection at once, without a closing handshake when the
+// transport can, which unblocks the peer's pending Recv and Send.
 func (p *peer) close() {
 	p.cancel()
+	if a, ok := p.conn.(transport.Aborter); ok {
+		a.Abort()
+		return
+	}
 	p.conn.Close()
 }
 

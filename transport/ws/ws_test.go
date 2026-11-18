@@ -1,6 +1,7 @@
 package ws_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -105,5 +106,53 @@ func TestRecvFramesDoNotAlias(t *testing.T) {
 	}
 	if string(got[0]) != `{"#":"first"}` || string(got[1]) != `{"#":"second, longer"}` || string(got[2]) != `{"#":"3"}` {
 		t.Fatalf("frames changed: %q", got)
+	}
+}
+
+// Abort must unblock a Recv and a Send that were given a context that is
+// never cancelled: that is how gundb interrupts them.
+func TestAbortUnblocksRecvAndSend(t *testing.T) {
+	conns := make(chan transport.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Accept(w, r)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		conns <- c
+	}))
+	defer srv.Close()
+	client, err := ws.Dialer{}.Dial(t.Context(), srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.(*ws.Conn).Abort()
+	server := (<-conns).(*ws.Conn)
+
+	recvDone := make(chan error, 1)
+	go func() { _, err := server.Recv(context.Background()); recvDone <- err }()
+	sendDone := make(chan error, 1)
+	go func() { // the client never reads, so the socket fills and Send blocks
+		big := make([]byte, 1<<20)
+		for {
+			if err := server.Send(context.Background(), big); err != nil {
+				sendDone <- err
+				return
+			}
+		}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if err := server.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	for name, done := range map[string]chan error{"Recv": recvDone, "Send": sendDone} {
+		select {
+		case err := <-done:
+			if !transport.IsClosed(err) {
+				t.Errorf("%s after Abort: %v, want a closed error", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s still blocked after Abort", name)
+		}
 	}
 }
