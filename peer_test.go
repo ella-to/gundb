@@ -202,3 +202,65 @@ func TestSlowSubscriberDoesNotDelayWriter(t *testing.T) {
 		t.Fatal("a subscriber twice over its queue was not disconnected")
 	}
 }
+
+// TestRepliesFromReadLoop checks that replies the read loop sends itself
+// keep their order, and that messages queued for the peer by others while
+// a frame is handled are still sent.
+func TestRepliesFromReadLoop(t *testing.T) {
+	db := newDB(t)
+	conn := newScriptConn()
+	conn.sent = make(chan []byte, 10_000)
+	go db.Attach(t.Context(), conn)
+	const n = 500
+	others := make(chan struct{})
+	go func() { // another goroutine queueing for the peer meanwhile
+		defer close(others)
+		var p *peer
+		for p == nil {
+			db.peersMu.Lock()
+			for q := range db.peers {
+				p = q
+			}
+			db.peersMu.Unlock()
+		}
+		for i := range n {
+			p.push([]byte(`{"#":"other` + strconv.Itoa(i) + `"}`))
+		}
+	}()
+	for i := range n {
+		conn.recv <- []byte(`{"#":"g` + strconv.Itoa(i) + `","get":{"#":"none` + strconv.Itoa(i) + `"}}`)
+	}
+	<-others
+	next, others_ := 0, 0
+	deadline := time.After(5 * time.Second)
+	for next < n || others_ < n {
+		var frame []byte
+		select {
+		case frame = <-conn.sent:
+		case <-deadline:
+			t.Fatalf("got %d of %d acks and %d of %d other messages", next, n, others_, n)
+		}
+		var batch []map[string]any
+		if frame[0] == '[' {
+			if err := json.Unmarshal(frame, &batch); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			var m map[string]any
+			if err := json.Unmarshal(frame, &m); err != nil {
+				t.Fatal(err)
+			}
+			batch = append(batch, m)
+		}
+		for _, m := range batch {
+			if ack, ok := m["@"].(string); ok {
+				if ack != "g"+strconv.Itoa(next) {
+					t.Fatalf("ack %q, want g%d: out of order", ack, next)
+				}
+				next++
+			} else if id, _ := m["#"].(string); strings.HasPrefix(id, "other") {
+				others_++
+			}
+		}
+	}
+}

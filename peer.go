@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ella.to/gundb/transport"
@@ -28,6 +29,13 @@ type peer struct {
 	fullSince time.Time     // when out last filled up, zero while it has room
 	outWake   chan struct{} // capacity 1: something is queued
 	outRoom   chan struct{} // closed when a full queue gets room again
+	// inFrame is set while the read loop handles a frame: what is queued
+	// meanwhile wakes no one, the read loop sends it after (flushOwn).
+	inFrame atomic.Bool
+
+	wmu      sync.Mutex  // held while a frame is written to conn
+	wbuf     []byte      // the buffer batches are joined in; under wmu
+	deadline *time.Timer // closes p if a write takes too long; under wmu
 
 	mu        sync.Mutex
 	pid       string
@@ -217,70 +225,125 @@ func (p *peer) readLoop() {
 			p.db.log.Debug("gundb: bad frame", "peer", p.conn.RemoteAddr(), "err", err)
 		}
 		var f frameSync // the puts of a frame share one sync
+		p.inFrame.Store(true)
 		for i := range msgs {
 			p.db.handleIn(p, &msgs[i], &f)
 		}
 		p.db.flush(&f)
+		p.inFrame.Store(false)
+		p.flushOwn()
 	}
 }
 
 // writeLoop sends queued messages, batching whatever has piled up into one
-// JSON array frame the way the reference mesh does, plus heartbeats.
+// JSON array frame the way the reference mesh does, plus heartbeats. The
+// read loop sends p's replies itself when it can (see flushOwn).
 func (p *peer) writeLoop() {
 	t := time.NewTicker(p.db.beat)
 	defer t.Stop()
-	// One timer for every send, which closes the peer if a send takes too
-	// long: no context and timer to allocate per frame.
-	deadline := time.AfterFunc(p.db.sendTimeout, p.close)
-	deadline.Stop()
-	defer deadline.Stop()
-	// A batch is joined into one buffer, reused from frame to frame: Send
-	// does not keep the frame it is given.
-	var buf []byte
+	defer p.stopDeadline()
 	for {
-		var frame []byte
-		var batch [][]byte
+		var err error
 		select {
 		case <-p.ctx.Done():
 			return
 		case <-t.C:
-			frame = heartbeat
+			p.wmu.Lock()
 			p.outMu.Lock()
 			if len(p.out) == 0 {
 				p.out = nil // idle: let the spare array go
 			}
 			p.outMu.Unlock()
+			err = p.writeFrameLocked(heartbeat)
+			p.wmu.Unlock()
 		case <-p.outWake:
-			batch = p.next()
-			switch len(batch) {
-			case 0:
-				continue
-			case 1:
-				frame = batch[0]
-			default:
-				frame = append(buf[:0], '[')
-				for i, raw := range batch {
-					if i > 0 {
-						frame = append(frame, ',')
-					}
-					frame = append(frame, raw...)
-				}
-				frame = append(frame, ']')
-				if cap(frame) <= maxKeptFrame {
-					buf = frame
-				}
+			p.wmu.Lock()
+			if batch := p.next(true); len(batch) > 0 {
+				err = p.writeLocked(batch)
 			}
-		}
-		deadline.Reset(p.db.sendTimeout)
-		err := p.conn.Send(context.Background(), frame)
-		p.reuse(batch)
-		if !deadline.Stop() { // the timer fired: the send took too long
-			err = context.DeadlineExceeded
+			p.wmu.Unlock()
 		}
 		if err != nil {
 			p.close()
 			return
 		}
+	}
+}
+
+// flushOwn sends what was queued for p while its read loop handled a
+// frame, from the read loop itself if no write is in progress: an ack then
+// costs no wake-up of the write loop. A read loop blocked here stops
+// reading p, which is the backpressure p's own replies call for;
+// sendTimeout bounds it.
+func (p *peer) flushOwn() {
+	p.outMu.Lock()
+	empty := len(p.out) == 0
+	p.outMu.Unlock()
+	if empty {
+		return
+	}
+	if !p.wmu.TryLock() {
+		p.wake() // the write loop is writing: it sends the rest
+		return
+	}
+	defer p.wmu.Unlock()
+	for {
+		batch := p.next(false)
+		if len(batch) == 0 {
+			return
+		}
+		if err := p.writeLocked(batch); err != nil {
+			p.close()
+			return
+		}
+	}
+}
+
+// writeLocked sends batch as one frame. Callers hold wmu, which keeps
+// batches in order: each is taken from the queue and sent under it.
+func (p *peer) writeLocked(batch [][]byte) error {
+	frame := batch[0]
+	if len(batch) > 1 {
+		// Joined into one buffer, reused from frame to frame: Send does
+		// not keep the frame it is given.
+		frame = append(p.wbuf[:0], '[')
+		for i, raw := range batch {
+			if i > 0 {
+				frame = append(frame, ',')
+			}
+			frame = append(frame, raw...)
+		}
+		frame = append(frame, ']')
+		if cap(frame) <= maxKeptFrame {
+			p.wbuf = frame
+		}
+	}
+	err := p.writeFrameLocked(frame)
+	p.reuse(batch)
+	return err
+}
+
+// writeFrameLocked sends one frame, closing p if that takes longer than
+// sendTimeout. One timer serves every write: none to allocate per frame.
+// Callers hold wmu.
+func (p *peer) writeFrameLocked(frame []byte) error {
+	if p.deadline == nil {
+		p.deadline = time.AfterFunc(p.db.sendTimeout, p.close)
+	} else {
+		p.deadline.Reset(p.db.sendTimeout)
+	}
+	err := p.conn.Send(context.Background(), frame)
+	if !p.deadline.Stop() { // the timer fired: the send took too long
+		err = context.DeadlineExceeded
+	}
+	return err
+}
+
+func (p *peer) stopDeadline() {
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	if p.deadline != nil {
+		p.deadline.Stop()
 	}
 }
 
@@ -305,6 +368,7 @@ func (p *peer) send(raw []byte) {
 		}
 		room := p.outRoom
 		p.outMu.Unlock()
+		p.wake() // even from the read loop: nobody else would make room
 		if timeout == nil {
 			t := time.NewTimer(p.db.slowPeer)
 			defer t.Stop()
@@ -355,19 +419,30 @@ func (p *peer) push(raw []byte) {
 func (p *peer) roomLocked() bool { return len(p.out) < maxOut && p.outBytes < maxOutBytes }
 
 // queueLocked appends raw to the queue, unlocks outMu and wakes the write
-// loop.
+// loop, unless the read loop is handling a frame: it sends the queue after.
+// inFrame is read under outMu, after the append, so flushOwn either sees
+// raw or the wake happens.
 func (p *peer) queueLocked(raw []byte) {
 	p.out = append(p.out, raw)
 	p.outBytes += len(raw)
+	later := p.inFrame.Load()
 	p.outMu.Unlock()
+	if !later {
+		p.wake()
+	}
+}
+
+// wake tells the write loop that something is queued.
+func (p *peer) wake() {
 	select {
 	case p.outWake <- struct{}{}:
 	default:
 	}
 }
 
-// next takes up to maxBatch queued messages, oldest first.
-func (p *peer) next() [][]byte {
+// next takes up to maxBatch queued messages, oldest first. With more set,
+// it wakes the write loop for what is left.
+func (p *peer) next(more bool) [][]byte {
 	p.outMu.Lock()
 	defer p.outMu.Unlock()
 	n := min(len(p.out), maxBatch)
@@ -380,9 +455,8 @@ func (p *peer) next() [][]byte {
 		p.out = nil
 	} else {
 		p.out = p.out[n:]
-		select { // more to send
-		case p.outWake <- struct{}{}:
-		default:
+		if more {
+			p.wake()
 		}
 	}
 	if p.roomLocked() {
