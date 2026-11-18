@@ -21,8 +21,10 @@ import (
 //
 // Entries are kept small, for relays that hold millions: the ID is hashed
 // to 64 bits (GUN's IDs are 9 random characters, about 53 bits, so a hash
-// collision is far less likely than two IDs being equal), and its time is
-// nanoseconds since the table's first use, from the monotonic clock.
+// collision is far less likely than two IDs being equal), its time is
+// milliseconds since the table's first use, from the monotonic clock, and
+// its sender a 32-bit handle (see handles). An entry holds no pointer, so
+// the garbage collector never scans the table, however large it grows.
 //
 // The table is split in shards by that hash, each with its own lock, so the
 // read loops of many peers don't all wait for one lock. Rotation is still
@@ -33,10 +35,11 @@ type dup struct {
 	seed maphash.Seed
 
 	baseOnce sync.Once
-	base     time.Time    // entry times count from here
-	rotated  atomic.Int64 // entry time of the last rotation
+	base     time.Time     // entry times count from here
+	rotated  atomic.Uint32 // entry time of the last rotation
 
-	shards [dupShards]dupShard
+	shards  [dupShards]dupShard
+	handles handles
 }
 
 // dupShards is how many locks the table is split over.
@@ -49,8 +52,8 @@ type dupShard struct {
 }
 
 type dupEntry struct {
-	at  int64 // nanoseconds since base
-	via *peer // nil for messages we created
+	at  uint32 // milliseconds since base; compared with wrapping subtraction
+	via uint32 // the sender's handle; 0 for messages we created
 }
 
 func newDup(ttl time.Duration) *dup {
@@ -64,19 +67,23 @@ func newDup(ttl time.Duration) *dup {
 	return d
 }
 
-// clock returns the current time as an entry time.
-func (d *dup) clock() int64 {
+// clock returns the current time as an entry time. It wraps after 49
+// days, which ages compare across: entries live for seconds.
+func (d *dup) clock() uint32 {
 	now := d.now()
 	d.baseOnce.Do(func() { d.base = now })
-	return int64(now.Sub(d.base))
+	return uint32(now.Sub(d.base).Milliseconds())
 }
+
+// ttlMs is the ttl in entry time.
+func (d *dup) ttlMs() uint32 { return uint32(d.ttl.Milliseconds()) }
 
 // rotate drops the older generation of every shard once ttl has passed
 // since the last rotation. Every entry in it was added before the last
 // rotation, at least ttl ago, so all of it has expired.
-func (d *dup) rotate(at int64) {
+func (d *dup) rotate(at uint32) {
 	last := d.rotated.Load()
-	if at-last < int64(d.ttl) || !d.rotated.CompareAndSwap(last, at) {
+	if at-last < d.ttlMs() || !d.rotated.CompareAndSwap(last, at) {
 		return
 	}
 	for i := range d.shards {
@@ -96,15 +103,16 @@ func (d *dup) track(id string, via *peer) (seen bool) {
 	d.rotate(at)
 	k := maphash.String(d.seed, id)
 	s := d.shard(k)
+	h := via.dupHandle() // read before the lock: it is set once, before use
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e, ok := s.lookup(k, at, d.ttl); ok {
+	if e, ok := s.lookup(k, at, d.ttlMs()); ok {
 		e.at = at
 		s.cur[k] = e
 		delete(s.prev, k)
 		return true
 	}
-	s.cur[k] = dupEntry{at: at, via: via}
+	s.cur[k] = dupEntry{at: at, via: h}
 	return false
 }
 
@@ -114,18 +122,18 @@ func (d *dup) via(id string) *peer {
 	k := maphash.String(d.seed, id)
 	s := d.shard(k)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, _ := s.lookup(k, at, d.ttl)
-	return e.via
+	e, _ := s.lookup(k, at, d.ttlMs())
+	s.mu.Unlock()
+	return d.handles.peer(e.via)
 }
 
 // lookup finds an unexpired entry. Callers hold s.mu.
-func (s *dupShard) lookup(k uint64, at int64, ttl time.Duration) (dupEntry, bool) {
+func (s *dupShard) lookup(k uint64, at, ttl uint32) (dupEntry, bool) {
 	e, ok := s.cur[k]
 	if !ok {
 		e, ok = s.prev[k]
 	}
-	if !ok || at-e.at > int64(ttl) {
+	if !ok || at-e.at > ttl {
 		return dupEntry{}, false
 	}
 	return e, true
@@ -139,12 +147,12 @@ func (d *dup) size() int {
 		s := &d.shards[i]
 		s.mu.Lock()
 		for _, e := range s.cur {
-			if at-e.at <= int64(d.ttl) {
+			if at-e.at <= d.ttlMs() {
 				n++
 			}
 		}
 		for k, e := range s.prev {
-			if _, dup := s.cur[k]; !dup && at-e.at <= int64(d.ttl) {
+			if _, dup := s.cur[k]; !dup && at-e.at <= d.ttlMs() {
 				n++
 			}
 		}
@@ -163,4 +171,78 @@ func (d *dup) held() int {
 		s.mu.Unlock()
 	}
 	return n
+}
+
+// handles gives each connected peer a 32-bit handle for the dup table: an
+// index into a table of peers, and a generation, so that a handle kept
+// after its peer left never finds the peer that took its index next.
+// Handle 0 is no peer.
+type handles struct {
+	mu    sync.RWMutex
+	peers []*peer  // by index; nil when free
+	gens  []uint32 // the generation each index is at
+	free  []uint32 // indexes to reuse
+}
+
+const (
+	handleIndexBits = 22 // 4 million connected peers
+	handleIndexMask = 1<<handleIndexBits - 1
+	handleGens      = 1 << (32 - handleIndexBits)
+)
+
+// add gives p a handle, unless 4 million peers hold one already: messages
+// from p are then still dropped when seen twice, but not routed back to it.
+func (t *handles) add(p *peer) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var i uint32
+	switch {
+	case len(t.free) > 0:
+		i = t.free[len(t.free)-1]
+		t.free = t.free[:len(t.free)-1]
+	case len(t.peers) <= handleIndexMask:
+		i = uint32(len(t.peers))
+		t.peers, t.gens = append(t.peers, nil), append(t.gens, 0)
+	default:
+		return
+	}
+	t.gens[i] = max(1, (t.gens[i]+1)%handleGens) // never 0: handle 0 is no peer
+	t.peers[i] = p
+	p.handle = t.gens[i]<<handleIndexBits | i
+}
+
+// remove frees p's handle.
+func (t *handles) remove(p *peer) {
+	if p.handle == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	i := p.handle & handleIndexMask
+	if t.peers[i] == p {
+		t.peers[i] = nil
+		t.free = append(t.free, i)
+	}
+}
+
+// peer returns the peer h stands for, or nil if it left.
+func (t *handles) peer(h uint32) *peer {
+	if h == 0 {
+		return nil
+	}
+	i := h & handleIndexMask
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if int(i) < len(t.peers) && t.gens[i] == h>>handleIndexBits {
+		return t.peers[i]
+	}
+	return nil
+}
+
+// dupHandle is p's handle, 0 for nil.
+func (p *peer) dupHandle() uint32 {
+	if p == nil {
+		return 0
+	}
+	return p.handle
 }

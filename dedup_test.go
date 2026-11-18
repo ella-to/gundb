@@ -11,6 +11,7 @@ func TestDup(t *testing.T) {
 	d := newDup(time.Second)
 	d.now = func() time.Time { return now }
 	p := &peer{}
+	d.handles.add(p)
 
 	if d.track("a", p) {
 		t.Fatal("first sighting reported as seen")
@@ -41,6 +42,7 @@ func TestDupGenerations(t *testing.T) {
 	d := newDup(time.Second)
 	d.now = func() time.Time { return now }
 	p := &peer{}
+	d.handles.add(p)
 
 	d.track("a", p)
 	now = now.Add(1500 * time.Millisecond)

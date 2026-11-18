@@ -37,6 +37,7 @@ type peer struct {
 	sent    atomic.Bool // a frame was sent since the last sweep
 	pinging atomic.Bool // a ping is waiting for its pong
 	slot    int         // the sweeper's slot; under db.peersMu
+	handle  uint32      // in the dup table; set once, before use
 
 	wmu      sync.Mutex  // held while a frame is written to conn
 	wbuf     []byte      // the buffer batches are joined in; under wmu
@@ -159,6 +160,7 @@ func (db *DB) addPeerLocked(p *peer) {
 	p.slot = db.nextSlot
 	db.nextSlot = (db.nextSlot + 1) % sweepSlots
 	db.slots[p.slot][p] = struct{}{}
+	db.dup.handles.add(p)
 	if p.reads() {
 		db.reading++
 	}
@@ -173,6 +175,7 @@ func (db *DB) removePeerLocked(p *peer) {
 	}
 	delete(db.peers, p)
 	delete(db.slots[p.slot], p)
+	db.dup.handles.remove(p)
 	if p.reads() {
 		db.reading--
 	}
