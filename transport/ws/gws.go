@@ -91,7 +91,28 @@ func AcceptWith(w http.ResponseWriter, r *http.Request, o AcceptOptions) (transp
 	if o.Compress {
 		u = compressingUpgrader()
 	}
-	c, err := u.Upgrade(w, r)
+	// Hijacked here rather than by gws, to read with the buffer net/http
+	// already has, which it keeps for as long as the handler runs: gws
+	// would take a second one from its pool. Bytes net/http has buffered
+	// are kept too.
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		return nil, errors.New("ws: the ResponseWriter cannot be hijacked")
+	}
+	netConn, brw, err := hj.Hijack()
+	if err != nil {
+		return nil, err
+	}
+	// It reads through net/http's wrapper of the socket, which locks on
+	// every read: point it at the socket itself, keeping what it holds.
+	br := brw.Reader
+	if n := br.Buffered(); n > 0 {
+		held, _ := br.Peek(n)
+		br.Reset(io.MultiReader(bytes.NewReader(bytes.Clone(held)), netConn))
+	} else {
+		br.Reset(netConn)
+	}
+	c, err := u.UpgradeFromConn(netConn, br, r)
 	if err != nil {
 		return nil, err
 	}
