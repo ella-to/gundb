@@ -3045,6 +3045,14 @@ node, for data it does not have (see
 `--compress` compresses frames with the clients that offer it (browsers
 do), for less bandwidth and some CPU.
 
+In a container with a memory limit, the server keeps the Go heap under 80%
+of it and collects garbage a quarter as often while there is room
+(`GOGC=400`), which saves 6–9% of its CPU per message. Set the limit
+yourself with `--memory-limit 2GB` (`0` for none), and the GOGC with
+`--gc-percent`; `GOMEMLIMIT` and `GOGC` in the environment are kept unless
+you pass these. Without a memory limit the collector runs as usual: a
+higher GOGC alone could run the machine out of memory.
+
 With `--max-nodes` or `--max-bytes`, every SEA user may keep that much in
 their space (`~/...`), and a write past it fails with `quota exceeded`
 (see [Quotas](#quotas-plans-and-usage); for plans per user, use the Go API).

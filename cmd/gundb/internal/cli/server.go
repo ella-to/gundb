@@ -91,6 +91,17 @@ the shell). Browsers connect with Gun(['http://localhost:8765/gun']).`,
 				Name:  "compress",
 				Usage: "compress WebSocket frames with clients that offer it (browsers do): about a third of the bandwidth, for some CPU",
 			},
+			&ucli.StringFlag{
+				Name:    "memory-limit",
+				Usage:   "memory the Go runtime aims to stay under, like 2GB; auto is 80% of the container's limit if it has one; 0 for none",
+				Value:   "auto",
+				Sources: ucli.EnvVars("GUNDB_MEMORY_LIMIT"),
+			},
+			&ucli.IntFlag{
+				Name:    "gc-percent",
+				Usage:   "how much the heap may grow between garbage collections, in percent (GOGC); 0 picks 400 under a memory limit, else Go's default of 100",
+				Sources: ucli.EnvVars("GUNDB_GC_PERCENT"),
+			},
 			&ucli.BoolFlag{
 				Name:  "ask-every-peer",
 				Usage: "ask every connected client for data this server does not have, like a GUN.js relay; by default only --peers and the clients that asked for the same node are asked",
@@ -107,6 +118,9 @@ func (a *App) serve(ctx context.Context, c *ucli.Command) error {
 			"gundb server takes no arguments, got %q", c.Args().Slice())
 	}
 	log, lib := a.logger(c)
+	if err := tuneGC(c, log); err != nil {
+		return err
+	}
 
 	host, path, err := listenAddr(c.String("addr"))
 	if err != nil {
@@ -360,9 +374,12 @@ func limitText(n int64, s string) string {
 	return s
 }
 
-// parseBytes reads a size like 10MB, 512KB, 1GB or 2048 (bytes). KB, MB
-// and GB are powers of 1024.
-func parseBytes(s string) (int64, error) {
+// parseBytes reads --max-bytes: a size like 10MB, 512KB, 1GB or 2048
+// (bytes). KB, MB and GB are powers of 1024.
+func parseBytes(s string) (int64, error) { return parseSize("max-bytes", s) }
+
+// parseSize reads a size for the flag called name, as parseBytes does.
+func parseSize(name, s string) (int64, error) {
 	s = strings.TrimSpace(strings.ToUpper(s))
 	if s == "" || s == "0" {
 		return 0, nil
@@ -379,7 +396,7 @@ func parseBytes(s string) (int64, error) {
 	}
 	n, err := strconv.ParseFloat(s, 64)
 	if err != nil || n < 0 {
-		return 0, fail("use a size such as 512KB, 10MB or 1GB", "bad --max-bytes %q", s)
+		return 0, fail("use a size such as 512KB, 10MB or 1GB", "bad --%s %q", name, s)
 	}
 	return int64(n * float64(mult)), nil
 }
