@@ -622,6 +622,26 @@ func (db *DB) syncField(ctx context.Context, soul, key string) {
 	db.syncKey(ctx, interestKey{soul, key})
 }
 
+// synced reports, without waiting, whether soul was already asked for and
+// the answers are in, which is what sync would wait for. It counts as a use
+// of the interest, as sync does.
+func (db *DB) synced(soul string) bool {
+	now := db.sweeps.Load()
+	db.interestMu.Lock()
+	defer db.interestMu.Unlock()
+	in, ok := db.interest[interestKey{soul: soul}]
+	if !ok {
+		return false
+	}
+	select {
+	case <-in.done:
+		in.used = now
+		return true
+	default:
+		return false
+	}
+}
+
 func (db *DB) syncKey(ctx context.Context, k interestKey) {
 	now := db.sweeps.Load()
 	db.interestMu.Lock()

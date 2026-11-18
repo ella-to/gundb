@@ -156,7 +156,8 @@ func (r *reader) objectJSON(b []byte, soul string, path map[string]bool) ([]byte
 	if r.net { // fetch all children in parallel before walking them
 		var wg sync.WaitGroup
 		for _, v := range n.Fields {
-			if l, ok := v.(Link); ok && !path[l.Soul] {
+			// A child already fetched needs no goroutine to wait for it.
+			if l, ok := v.(Link); ok && !path[l.Soul] && !r.db.synced(l.Soul) {
 				wg.Go(func() { r.db.sync(r.ctx, l.Soul) })
 			}
 		}
