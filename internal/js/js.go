@@ -4,10 +4,12 @@ package js
 
 import (
 	"cmp"
+	"encoding/binary"
 	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // Number renders f the way JSON.stringify does (ECMAScript
@@ -84,8 +86,42 @@ func AppendQuote(dst []byte, s string) []byte {
 }
 
 // plain reports whether s is valid UTF-8 with nothing to escape, so it can
-// be quoted as is.
+// be quoted as is. It checks eight bytes per step (SWAR): every string on
+// the wire goes through it, which made the byte loop a tenth of a relay's
+// CPU when answering reads.
 func plain(s string) bool {
+	if len(s) < 8 {
+		return plainBytes(s)
+	}
+	const (
+		lo = 0x0101010101010101
+		hi = 0x8080808080808080
+	)
+	b := unsafe.Slice(unsafe.StringData(s), len(s))
+	var high uint64 // every word ORed: its top bits say whether all is ASCII
+	for i := 0; i < len(b); i += 8 {
+		// The last word overlaps the one before it unless len(s) is a
+		// multiple of 8: no byte loop for the tail.
+		w := binary.LittleEndian.Uint64(b[min(i, len(b)-8):])
+		// The top bit of a byte is set in ctl where the byte is below 0x20,
+		// in quote where it is '"' and in back where it is '\\'. A borrow
+		// can also set it in a byte above one that matched, never in a word
+		// where no byte matched.
+		ctl := (w - lo*0x20) &^ w
+		q := w ^ (lo * '"')
+		quote := (q - lo) &^ q
+		bs := w ^ (lo * '\\')
+		back := (bs - lo) &^ bs
+		if (ctl|quote|back)&hi != 0 {
+			return false
+		}
+		high |= w
+	}
+	return high&hi == 0 || utf8.ValidString(s)
+}
+
+// plainBytes is plain, one byte per step.
+func plainBytes(s string) bool {
 	ascii := true
 	for i := 0; i < len(s); i++ {
 		c := s[i]

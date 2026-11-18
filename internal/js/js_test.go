@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"unicode/utf16"
 )
@@ -87,4 +88,30 @@ func TestAppendNumberMatchesNumber(t *testing.T) {
 			t.Fatalf("AppendNumber(%v) = %s, want %s", f, got, want)
 		}
 	}
+}
+
+func TestPlain(t *testing.T) {
+	for _, s := range []string{
+		"", "a", "hello", "1234567", "12345678", strings.Repeat("x", 100),
+		`abc"def`, `0123456\`, "01234567\n", "héllo wörld", "\xff\xfe",
+		strings.Repeat("y", 17) + "\x01", strings.Repeat("é", 40), "abcdefg\x80",
+		"~pubkey.abcDEF_-/profile", `0123456789"`, strings.Repeat("z", 64) + "\xc3",
+		"\x1f1234567", "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f", "\x80\x80\x80\x80\x80\x80\x80\x80",
+		"!!!!!!!!", "\x20\x20\x20\x20\x20\x20\x20\x20\x21", "\x21\x21\x21\x21\x21\x21\x21\x00",
+	} {
+		if got, want := plain(s), plainBytes(s); got != want {
+			t.Errorf("plain(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
+func FuzzPlain(f *testing.F) {
+	f.Add("hello")
+	f.Add(`0123456789"abcdefg`)
+	f.Add("héllo wörld, héllo wörld")
+	f.Fuzz(func(t *testing.T, s string) {
+		if got, want := plain(s), plainBytes(s); got != want {
+			t.Fatalf("plain(%q) = %v, want %v", s, got, want)
+		}
+	})
 }
