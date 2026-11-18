@@ -72,6 +72,7 @@ func TestPeerQueueOrderAndBatches(t *testing.T) {
 	if p.out == nil || len(p.out) != n {
 		t.Fatalf("queued %d, want %d", len(p.out), n)
 	}
+	p.db.beat = 50 * time.Millisecond
 	go p.writeLoop()
 
 	var got []int
@@ -96,10 +97,20 @@ func TestPeerQueueOrderAndBatches(t *testing.T) {
 			t.Fatalf("message %d is %d: out of order", i, v)
 		}
 	}
-	p.outMu.Lock()
-	defer p.outMu.Unlock()
-	if p.out != nil {
-		t.Fatalf("drained queue still holds %d slots", cap(p.out))
+	// A drained queue may keep its array for the next message, but not
+	// past a heartbeat: an idle peer holds no queue memory.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p.outMu.Lock()
+		out := p.out
+		p.outMu.Unlock()
+		if out == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("idle queue still holds %d slots", cap(out))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

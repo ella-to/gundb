@@ -233,13 +233,19 @@ func (p *peer) writeLoop() {
 	var buf []byte
 	for {
 		var frame []byte
+		var batch [][]byte
 		select {
 		case <-p.ctx.Done():
 			return
 		case <-t.C:
 			frame = heartbeat
+			p.outMu.Lock()
+			if len(p.out) == 0 {
+				p.out = nil // idle: let the spare array go
+			}
+			p.outMu.Unlock()
 		case <-p.outWake:
-			batch := p.next()
+			batch = p.next()
 			switch len(batch) {
 			case 0:
 				continue
@@ -261,6 +267,7 @@ func (p *peer) writeLoop() {
 		}
 		deadline.Reset(sendTimeout)
 		err := p.conn.Send(context.Background(), frame)
+		p.reuse(batch)
 		if !deadline.Stop() { // the timer fired: the send took too long
 			err = context.DeadlineExceeded
 		}
@@ -318,7 +325,8 @@ func (p *peer) next() [][]byte {
 	n := min(len(p.out), maxBatch)
 	batch := p.out[:n:n]
 	if n == len(p.out) {
-		p.out = nil // drained: let the backing array go
+		batch = p.out[:n] // drained: reuse may give the array back
+		p.out = nil
 	} else {
 		p.out = p.out[n:]
 		select { // more to send
@@ -331,6 +339,21 @@ func (p *peer) next() [][]byte {
 		p.outRoom = nil
 	}
 	return batch
+}
+
+// reuse gives the array of a sent batch back to the queue if the queue is
+// still empty, so the next send does not allocate one. writeLoop lets it
+// go on the next heartbeat if the peer stays idle.
+func (p *peer) reuse(batch [][]byte) {
+	if cap(batch) == 0 || cap(batch) > 256 {
+		return
+	}
+	clear(batch[:cap(batch)]) // let the sent messages go
+	p.outMu.Lock()
+	if p.out == nil {
+		p.out = batch[:0]
+	}
+	p.outMu.Unlock()
 }
 
 // close drops the connection at once, without a closing handshake when the
