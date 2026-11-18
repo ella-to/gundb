@@ -87,6 +87,23 @@ func appendRaw(b []byte, raw json.RawMessage) []byte {
 // is set.
 func (g graph) appendJSON(b []byte, sorted bool) ([]byte, error) {
 	b = append(b, '{')
+	if !sorted { // no key list to build: range over the map
+		for soul, n := range g {
+			if b[len(b)-1] != '{' {
+				b = append(b, ',')
+			}
+			b = append(js.AppendQuote(b, soul), ':')
+			if n == nil {
+				b = append(b, "null"...)
+				continue
+			}
+			var err error
+			if b, err = n.appendJSON(b, false); err != nil {
+				return nil, err
+			}
+		}
+		return append(b, '}'), nil
+	}
 	for i, soul := range keysOf(g, sorted) {
 		if i > 0 {
 			b = append(b, ',')
@@ -115,7 +132,37 @@ func keysOf[V any](m map[string]V, sorted bool) []string {
 // appendJSON appends the GUN wire form of n, with fields sorted if sorted
 // is set.
 func (n *Node) appendJSON(b []byte, sorted bool) ([]byte, error) {
-	return n.appendKeysJSON(b, keysOf(n.Fields, sorted))
+	if sorted {
+		return n.appendKeysJSON(b, keysOf(n.Fields, true))
+	}
+	// Unsorted, the states and the values are each written in map order.
+	// The two orders may differ, which means nothing to GUN, and no key
+	// list is built.
+	b = append(b, `{"_":{"#":`...)
+	b = js.AppendQuote(b, n.Soul)
+	b = append(b, `,">":{`...)
+	first := true
+	for k := range n.Fields {
+		s, ok := n.States[k]
+		if !ok {
+			return nil, fmt.Errorf("gundb: node %q has no state for %q", n.Soul, k)
+		}
+		if !first {
+			b = append(b, ',')
+		}
+		first = false
+		b = append(js.AppendQuote(b, k), ':')
+		b = js.AppendNumber(b, s)
+	}
+	b = append(b, "}}"...)
+	for k, v := range n.Fields {
+		b = append(js.AppendQuote(append(b, ','), k), ':')
+		var err error
+		if b, err = appendValue(b, v); err != nil {
+			return nil, fmt.Errorf("gundb: node %q field %q: %w", n.Soul, k, err)
+		}
+	}
+	return append(b, '}'), nil
 }
 
 // appendKeysJSON appends the GUN wire form of n with only the fields keys.

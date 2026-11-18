@@ -448,14 +448,27 @@ func (db *DB) wire(m *message) []byte {
 	return m.raw
 }
 
+// encode returns m's wire form. It is built in a pooled buffer and copied
+// out at its exact size, instead of growing a new buffer from nothing.
 func (db *DB) encode(m *message) []byte {
-	raw, err := m.appendWire(nil)
+	bp := encodeBufs.Get().(*[]byte)
+	defer encodeBufs.Put(bp)
+	raw, err := m.appendWire((*bp)[:0])
 	if err != nil {
 		db.log.Error("gundb: encode failed", "err", err)
 		return nil
 	}
-	return raw
+	if cap(raw) <= maxPooledEncode {
+		*bp = raw
+	}
+	return bytes.Clone(raw)
 }
+
+// encodeBufs are the buffers encode builds in; one that grew past
+// maxPooledEncode is let go, so one large node does not keep its memory.
+var encodeBufs = sync.Pool{New: func() any { b := make([]byte, 0, 1024); return &b }}
+
+const maxPooledEncode = 64 << 10
 
 func errJSON(err error) json.RawMessage { return json.RawMessage(jsQuote(err.Error())) }
 
