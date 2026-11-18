@@ -116,6 +116,15 @@ type Options struct {
 	// to about a third, for some CPU per frame: worth it when bandwidth
 	// costs more than CPU.
 	Compress bool
+
+	// FlushDelay lets messages for a peer wait up to this long, from the
+	// first one queued, to be sent together in one frame: for a relay
+	// passing fast-changing data (cursors, presence, chat) to many
+	// subscribers, a frame then carries several updates, and the system
+	// calls and CPU per update fall with it, for that much more latency.
+	// Replies to a peer's own requests are not delayed. 0, the default,
+	// sends at once.
+	FlushDelay time.Duration
 }
 
 // PeerInfo describes one connection, for Options.OnConnect and
@@ -144,6 +153,7 @@ type DB struct {
 	// sendTimeout and slowPeer, read once in New: tests change them, and a
 	// peer's loops must not race with the next test.
 	sendTimeout, slowPeer time.Duration
+	flushDelay            time.Duration // Options.FlushDelay
 	log                   *slog.Logger
 
 	state *stateGen
@@ -249,6 +259,7 @@ func New(opts ...Options) *DB {
 
 		sendTimeout: sendTimeout,
 		slowPeer:    slowPeer,
+		flushDelay:  max(0, o.FlushDelay),
 		log:         o.Logger,
 		state:       newStateGen(),
 		dup:         newDup(0),

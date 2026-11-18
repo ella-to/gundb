@@ -265,3 +265,26 @@ func TestRepliesFromReadLoop(t *testing.T) {
 		}
 	}
 }
+
+// TestFlushDelayBatches checks that with Options.FlushDelay, messages
+// queued close together go out in one frame, after the delay.
+func TestFlushDelayBatches(t *testing.T) {
+	db := New(Options{FlushDelay: 50 * time.Millisecond})
+	t.Cleanup(func() { db.Close() })
+	conn := newFakeConn(false)
+	ctx, cancel := context.WithCancel(db.ctx)
+	t.Cleanup(cancel)
+	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
+	start := time.Now()
+	for i := range 5 {
+		p.push([]byte(strconv.Itoa(i)))
+		time.Sleep(5 * time.Millisecond)
+	}
+	frame := <-conn.frames
+	if took := time.Since(start); took < 45*time.Millisecond {
+		t.Errorf("sent after %s, before the delay", took)
+	}
+	if string(frame) != "[0,1,2,3,4]" {
+		t.Errorf("frame %s, want the 5 messages in one", frame)
+	}
+}

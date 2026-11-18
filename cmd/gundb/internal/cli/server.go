@@ -91,6 +91,11 @@ the shell). Browsers connect with Gun(['http://localhost:8765/gun']).`,
 				Name:  "compress",
 				Usage: "compress WebSocket frames with clients that offer it (browsers do): about a third of the bandwidth, for some CPU",
 			},
+			&ucli.DurationFlag{
+				Name:    "flush-delay",
+				Usage:   "let messages to a client wait up to this long to go out together, like 10ms: less CPU per update when many clients watch fast-changing data, for that much latency",
+				Sources: ucli.EnvVars("GUNDB_FLUSH_DELAY"),
+			},
 			&ucli.StringFlag{
 				Name:    "memory-limit",
 				Usage:   "memory the Go runtime aims to stay under, like 2GB; auto is 80% of the container's limit if it has one; 0 for none",
@@ -158,6 +163,7 @@ func (a *App) serve(ctx context.Context, c *ucli.Command) error {
 		// don't ask each of them for what the server does not have.
 		RouteByInterest: !c.Bool("ask-every-peer"),
 		Compress:        c.Bool("compress"),
+		FlushDelay:      c.Duration("flush-delay"),
 	})
 	defer db.Close()
 

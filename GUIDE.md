@@ -3045,6 +3045,13 @@ node, for data it does not have (see
 `--compress` compresses frames with the clients that offer it (browsers
 do), for less bandwidth and some CPU.
 
+`--flush-delay 10ms` lets the updates for a client wait up to 10ms to go
+out in one frame. When many clients watch data that changes many times a
+second (cursors, presence, a busy chat), that cuts the server's CPU per
+update: with 1,000 subscribers and 200 updates a second, a 20ms delay
+took it from 5 to 2.8 µs, for 14ms more latency. Replies to a client's
+own requests are never delayed.
+
 In a container with a memory limit, the server keeps the Go heap under 80%
 of it and collects garbage a quarter as often while there is room
 (`GOGC=400`), which saves 6–9% of its CPU per message. Set the limit

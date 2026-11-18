@@ -52,6 +52,7 @@ var (
 	duration   = flag.Duration("duration", 10*time.Second, "length of the write, read and fanout phases")
 	size       = flag.Int("size", 100, "bytes per written value")
 	rate       = flag.Int("rate", 10, "fanout: updates per second sent to all subscribers")
+	flushDelay = flag.Duration("flush-delay", 0, "relay: Options.FlushDelay")
 	store      = flag.String("store", "memory", "relay store: memory, pebble (synced) or pebble-nosync")
 	serverCPUs = flag.Int("server-cpus", runtime.NumCPU()/2, "GOMAXPROCS of the relay")
 )
@@ -97,7 +98,7 @@ func runServer() {
 	default:
 		log.Fatalf("unknown -store %q", *store)
 	}
-	db := gundb.New(gundb.Options{Store: st})
+	db := gundb.New(gundb.Options{Store: st, FlushDelay: *flushDelay})
 	defer db.Close()
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -150,7 +151,7 @@ type relay struct {
 func startRelay() *relay {
 	exe, err := os.Executable()
 	check(err)
-	cmd := exec.Command(exe, "-serve", "-store", *store)
+	cmd := exec.Command(exe, "-serve", "-store", *store, "-flush-delay", flushDelay.String())
 	cmd.Env = append(os.Environ(), fmt.Sprintf("GOMAXPROCS=%d", *serverCPUs))
 	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()

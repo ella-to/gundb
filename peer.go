@@ -29,6 +29,7 @@ type peer struct {
 	fullSince time.Time     // when out last filled up, zero while it has room
 	outRoom   chan struct{} // closed when a full queue gets room again
 	writing   bool          // a write loop is running
+	firstAt   time.Time     // when the oldest queued message was queued, with FlushDelay
 	// inFrame is set while the read loop handles a frame: what is queued
 	// meanwhile starts no write loop, the read loop sends it after
 	// (flushOwn).
@@ -284,9 +285,13 @@ func (p *peer) readLoop() {
 func (p *peer) writeLoop() {
 	for {
 		p.wmu.Lock()
-		batch, beat := p.take()
+		batch, beat, wait := p.take()
 		var err error
 		switch {
+		case wait > 0: // Options.FlushDelay: let more pile up
+			p.wmu.Unlock()
+			time.Sleep(wait)
+			continue
 		case len(batch) > 0:
 			err = p.writeLocked(batch)
 		case beat:
@@ -304,19 +309,25 @@ func (p *peer) writeLoop() {
 }
 
 // take returns the next batch to send, or whether a heartbeat is due if
-// nothing is queued. With neither, it marks the write loop as ended.
-func (p *peer) take() (batch [][]byte, beat bool) {
+// nothing is queued, or how long to wait for more with Options.FlushDelay.
+// With none of these, it marks the write loop as ended.
+func (p *peer) take() (batch [][]byte, beat bool, wait time.Duration) {
 	p.outMu.Lock()
 	defer p.outMu.Unlock()
 	if len(p.out) > 0 {
+		if d := p.db.flushDelay; d > 0 && len(p.out) < maxBatch {
+			if wait := d - time.Since(p.firstAt); wait > 0 {
+				return nil, false, wait
+			}
+		}
 		p.beatDue.Store(false) // what is sent now is as good
-		return p.nextLocked(), false
+		return p.nextLocked(), false, 0
 	}
 	if p.beatDue.Swap(false) {
-		return nil, true
+		return nil, true, 0
 	}
 	p.writing = false
-	return nil, false
+	return nil, false, 0
 }
 
 // flushOwn sends what was queued for p while its read loop handled a
@@ -484,6 +495,9 @@ func (p *peer) roomLocked() bool { return len(p.out) < maxOut && p.outBytes < ma
 // the read loop sends the queue after. inFrame is read under outMu, after
 // the append, so flushOwn either sees raw or a write loop is started.
 func (p *peer) queueLocked(raw []byte) {
+	if len(p.out) == 0 && p.db.flushDelay > 0 {
+		p.firstAt = time.Now()
+	}
 	p.out = append(p.out, raw)
 	p.outBytes += len(raw)
 	if !p.inFrame.Load() {
