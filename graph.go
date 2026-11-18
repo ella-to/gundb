@@ -91,13 +91,20 @@ func (n *Node) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if !hasMeta || meta.Soul == "" {
 		return fmt.Errorf("gundb: node has no valid _ metadata")
 	}
-	*n = Node{Soul: meta.Soul, Fields: fields, States: make(map[string]float64, len(fields))}
 	for k := range fields {
-		state, ok := meta.States[k]
-		if !ok {
+		if _, ok := meta.States[k]; !ok {
 			return fmt.Errorf("gundb: node %q field %q has no state", meta.Soul, k)
 		}
-		n.States[k] = state
+	}
+	if len(fields) > 0 && len(meta.States) == len(fields) {
+		// The usual case: ">" holds the states of exactly these fields, so
+		// its map is the node's, not copied.
+		*n = Node{Soul: meta.Soul, Fields: fields, States: meta.States}
+		return nil
+	}
+	*n = Node{Soul: meta.Soul, Fields: fields, States: make(map[string]float64, len(fields))}
+	for k := range fields {
+		n.States[k] = meta.States[k]
 	}
 	return nil
 }
