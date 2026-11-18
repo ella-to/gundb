@@ -51,6 +51,25 @@ func BenchmarkEncodePut(b *testing.B) {
 	}
 }
 
+// BenchmarkEncodeWire is how the relay encodes a message it sends: a reply
+// or a put that is not passed on as it was received.
+func BenchmarkEncodeWire(b *testing.B) {
+	msgs, err := readFrame([]byte(putFrame))
+	if err != nil {
+		b.Fatal(err)
+	}
+	m := &msgs[0]
+	m.raw = nil
+	db := New()
+	defer db.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		if db.encode(m) == nil {
+			b.Fatal("encode failed")
+		}
+	}
+}
+
 // discardConn accepts and drops every frame.
 type discardConn struct{ fakeConn }
 
