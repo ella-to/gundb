@@ -162,7 +162,7 @@ type DB struct {
 	writing  int // connected peers we write to
 	outbound []*outbound
 	links    atomic.Pointer[links] // see linksChangedLocked
-	changed  chan struct{} // closed and replaced whenever connectivity changes
+	changed  chan struct{}         // closed and replaced whenever connectivity changes
 
 	reqMu   sync.Mutex
 	pending map[string]*request
@@ -176,8 +176,8 @@ type DB struct {
 	watchMu  sync.Mutex
 	watchers map[string]map[*watcher]struct{}
 
-	subsMu sync.Mutex
-	subs   map[string]map[*peer]struct{} // soul -> peers that asked for it
+	subs     [subShards]subShard // soul -> peers that asked for it, by soul hash
+	subsSeed maphash.Seed
 
 	canRead      func(ctx context.Context, soul, field string) bool
 	canWrite     func(ctx context.Context, soul, field string) bool
@@ -233,12 +233,13 @@ func New(opts ...Options) *DB {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	db := &DB{
-		pid:      o.PID,
-		store:    o.Store,
-		dialer:   o.Dialer,
-		wait:     o.Wait,
-		beat:     heartbeatEvery,
-		pong:     pongWait,
+		pid:    o.PID,
+		store:  o.Store,
+		dialer: o.Dialer,
+		wait:   o.Wait,
+		beat:   heartbeatEvery,
+		pong:   pongWait,
+
 		log:      o.Logger,
 		state:    newStateGen(),
 		dup:      newDup(0),
@@ -253,7 +254,7 @@ func New(opts ...Options) *DB {
 		fieldInterest: map[string]int{},
 		watchers:      map[string]map[*watcher]struct{}{},
 		mergeSeed:     maphash.MakeSeed(),
-		subs:          map[string]map[*peer]struct{}{},
+		subsSeed:      maphash.MakeSeed(),
 
 		canRead:      o.CanRead,
 		canWrite:     o.CanWrite,
@@ -441,4 +442,18 @@ func (db *DB) connected(ctx context.Context, way PeerMode) bool {
 			return false
 		}
 	}
+}
+
+// subShards is how many locks the subscriptions are split over, so that
+// writes to different nodes don't queue on one lock to find who wants them.
+const subShards = 64
+
+type subShard struct {
+	mu   sync.Mutex
+	subs map[string]map[*peer]struct{}
+	_    [112]byte // a cache line of its own (128 bytes on Apple's cores)
+}
+
+func (db *DB) subShard(soul string) *subShard {
+	return &db.subs[maphash.String(db.subsSeed, soul)%subShards]
 }

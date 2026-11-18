@@ -603,9 +603,10 @@ func TestRelayForwardsToSubscribersOnly(t *testing.T) {
 	if v, err := fan.Get("news").Get("v").Once[string](ctx); err != nil || v != "first" {
 		t.Fatalf("fan read %q, %v", v, err)
 	}
-	relay.subsMu.Lock()
-	n := len(relay.subs["news"])
-	relay.subsMu.Unlock()
+	sh := relay.subShard("news")
+	sh.mu.Lock()
+	n := len(sh.subs["news"])
+	sh.mu.Unlock()
 	if n != 1 {
 		t.Fatalf("news has %d subscribers, want 1", n)
 	}
@@ -623,9 +624,16 @@ func TestRelayForwardsToSubscribersOnly(t *testing.T) {
 
 	fan.Close()
 	eventually(t, func() bool {
-		relay.subsMu.Lock()
-		defer relay.subsMu.Unlock()
-		return len(relay.subs) == 0
+		for i := range relay.subs {
+			sh := &relay.subs[i]
+			sh.mu.Lock()
+			n := len(sh.subs)
+			sh.mu.Unlock()
+			if n > 0 {
+				return false
+			}
+		}
+		return true
 	})
 }
 

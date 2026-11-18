@@ -463,13 +463,16 @@ func (p *peer) want(soul string) {
 	if known {
 		return
 	}
-	db := p.db
-	db.subsMu.Lock()
-	defer db.subsMu.Unlock()
-	if db.subs[soul] == nil {
-		db.subs[soul] = map[*peer]struct{}{}
+	sh := p.db.subShard(soul)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.subs == nil {
+		sh.subs = map[string]map[*peer]struct{}{}
 	}
-	db.subs[soul][p] = struct{}{}
+	if sh.subs[soul] == nil {
+		sh.subs[soul] = map[*peer]struct{}{}
+	}
+	sh.subs[soul][p] = struct{}{}
 }
 
 // unsubscribe forgets everything a disconnected peer asked for.
@@ -477,13 +480,14 @@ func (db *DB) unsubscribe(p *peer) {
 	p.mu.Lock()
 	souls := slices.Collect(maps.Keys(p.wants))
 	p.mu.Unlock()
-	db.subsMu.Lock()
-	defer db.subsMu.Unlock()
 	for _, soul := range souls {
-		delete(db.subs[soul], p)
-		if len(db.subs[soul]) == 0 {
-			delete(db.subs, soul)
+		sh := db.subShard(soul)
+		sh.mu.Lock()
+		delete(sh.subs[soul], p)
+		if len(sh.subs[soul]) == 0 {
+			delete(sh.subs, soul)
 		}
+		sh.mu.Unlock()
 	}
 }
 
@@ -493,38 +497,44 @@ func (db *DB) unsubscribe(p *peer) {
 // connected peers.
 func (db *DB) recipients(g graph) []*peer {
 	upstream := db.upstream(PeerWrite)
-
-	db.subsMu.Lock()
-	defer db.subsMu.Unlock()
-	var subs []map[*peer]struct{}
-	n := 0
-	for soul := range g {
-		if s := db.subs[soul]; len(s) > 0 {
-			subs = append(subs, s)
-			n += len(s)
-		}
+	var out []*peer
+	// Which upstream peers are subscribers already, found under the lock
+	// of the souls' shards, so they are not added twice.
+	var subscribed [8]bool
+	upSeen := subscribed[:0]
+	if len(upstream) <= len(subscribed) {
+		upSeen = subscribed[:len(upstream)]
+	} else {
+		upSeen = make([]bool, len(upstream))
 	}
-	if len(subs) <= 1 { // the usual case: no set needed to drop duplicates
-		out := make([]*peer, 0, n+len(upstream))
-		for _, s := range subs {
+	souls := 0 // souls with subscribers
+	for soul := range g {
+		sh := db.subShard(soul)
+		sh.mu.Lock()
+		if s := sh.subs[soul]; len(s) > 0 {
+			souls++
+			if out == nil {
+				out = make([]*peer, 0, len(s)+len(upstream))
+			}
 			for p := range s {
 				out = append(out, p)
 			}
-		}
-		for _, p := range upstream {
-			if len(subs) == 0 || !has(subs[0], p) {
-				out = append(out, p)
+			for i, p := range upstream {
+				upSeen[i] = upSeen[i] || has(s, p)
 			}
 		}
-		return out
+		sh.mu.Unlock()
 	}
-	set := make(map[*peer]struct{}, n+len(upstream))
-	for _, s := range subs {
-		for p := range s {
-			set[p] = struct{}{}
+	for i, p := range upstream {
+		if !upSeen[i] {
+			out = append(out, p)
 		}
 	}
-	for _, p := range upstream {
+	if souls <= 1 { // the usual case: no set needed to drop duplicates
+		return out
+	}
+	set := make(map[*peer]struct{}, len(out))
+	for _, p := range out {
 		set[p] = struct{}{}
 	}
 	return slices.Collect(maps.Keys(set))

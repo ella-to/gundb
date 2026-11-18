@@ -406,9 +406,10 @@ func (db *DB) askFor(q *getQuery) []*peer {
 	if q.Soul == "" {
 		return out
 	}
-	db.subsMu.Lock()
-	defer db.subsMu.Unlock()
-	for s := range db.subs[q.Soul] {
+	sh := db.subShard(q.Soul)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	for s := range sh.subs[q.Soul] {
 		if s.origin == nil && !slices.Contains(out, s) { // dialled peers are in out already
 			out = append(out, s)
 		}
