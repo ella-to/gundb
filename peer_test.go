@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -164,5 +165,45 @@ func TestSendTimeoutDropsPeer(t *testing.T) {
 	case <-stuck.ctx.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("a peer stuck in Send was not dropped")
+	}
+}
+
+// TestSlowSubscriberDoesNotDelayWriter checks that a subscriber that stopped
+// reading never makes a writer wait, and is disconnected once it is far
+// enough behind.
+func TestSlowSubscriberDoesNotDelayWriter(t *testing.T) {
+	db := New()
+	t.Cleanup(func() { db.Close() })
+	subscriber := func(conn transport.Conn) *peer {
+		ctx, cancel := context.WithCancel(db.ctx)
+		t.Cleanup(cancel)
+		p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+		go p.writeLoop()
+		p.want("users/alice")
+		return p
+	}
+	stalled := subscriber(newFakeConn(true))
+	for range 10 {
+		subscriber(&discardConn{*newFakeConn(false)})
+	}
+	writer := subscriber(&discardConn{*newFakeConn(false)}) // its own acks
+
+	start := time.Now()
+	for i := range 3 * maxOut {
+		frame := strings.ReplaceAll(putFrame, "1700000000000", strconv.Itoa(1700000000000+i))
+		frame = strings.Replace(frame, "J0XPPtCHI", "w"+strconv.Itoa(i), 1)
+		msgs, err := readFrame([]byte(frame))
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.handle(writer, &msgs[0])
+	}
+	if took := time.Since(start); took > slowPeer/2 {
+		t.Errorf("%d puts took %s with a stalled subscriber", 3*maxOut, took)
+	}
+	select {
+	case <-stalled.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("a subscriber twice over its queue was not disconnected")
 	}
 }

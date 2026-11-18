@@ -61,16 +61,24 @@ func (db *DB) readableNode(p *peer, n *Node) {
 // When one message goes to many peers, pass the same non-nil memo for all
 // of them: each distinct view of the message (which fields are left) is
 // then encoded once, however many peers share it.
-func (db *DB) sendTo(q *peer, m *message, raw []byte, memo *fanout) {
-	if !db.checksReads(q) || len(m.Put) == 0 {
+//
+// With wait set it waits while q's queue is full (peer.send), for our own
+// writes; otherwise it never waits (peer.push).
+func (db *DB) sendTo(q *peer, m *message, raw []byte, memo *fanout, wait bool) {
+	if db.checksReads(q) && len(m.Put) > 0 {
+		if memo == nil {
+			memo = &fanout{}
+		}
+		r := memo.view(db, q, m, raw)
+		if r.none {
+			return
+		}
+		raw = r.raw
+	}
+	if wait {
 		q.send(raw)
-		return
-	}
-	if memo == nil {
-		memo = &fanout{}
-	}
-	if r := memo.view(db, q, m, raw); !r.none {
-		q.send(r.raw)
+	} else {
+		q.push(raw)
 	}
 }
 

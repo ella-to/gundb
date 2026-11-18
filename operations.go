@@ -735,7 +735,7 @@ func (db *DB) offerBatch(keys []interestKey, p *peer) {
 		}
 		m := &message{ID: randomID(9), Put: g}
 		db.dup.track(m.ID, nil)
-		db.sendTo(p, m, db.encode(m), nil)
+		db.sendTo(p, m, db.encode(m), nil, true)
 		g = graph{}
 	}
 	for _, k := range keys {
@@ -790,7 +790,7 @@ func (db *DB) offer(k interestKey, peers []*peer) {
 		raw := db.encode(m)
 		memo := &fanout{}
 		for _, p := range peers {
-			db.sendTo(p, m, raw, memo)
+			db.sendTo(p, m, raw, memo, true)
 		}
 	}
 }

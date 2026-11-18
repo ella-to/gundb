@@ -119,13 +119,13 @@ func (db *DB) handleAck(p *peer, m *message, f *frameSync) {
 	}
 	if r := db.answer(p, m); r != nil {
 		if r.to != nil && len(m.Put) > 0 { // data for a get we are relaying
-			db.sendTo(r.to, m, db.wire(m), nil)
+			db.sendTo(r.to, m, db.wire(m), nil, false)
 		}
 		return
 	}
 	if to := db.dup.via(m.Ack); to != nil && to != p {
 		db.dup.track(m.Ack, nil) // keep the route alive for chunked replies
-		db.sendTo(to, m, db.wire(m), nil)
+		db.sendTo(to, m, db.wire(m), nil, false)
 	}
 }
 
@@ -179,7 +179,7 @@ func (db *DB) putDone(p *peer, m *message, changed graph, stale bool, err error)
 	memo := &fanout{}
 	for _, q := range db.recipients(changed) {
 		if q != p && !m.sentToPeer(q) {
-			db.sendTo(q, m, raw, memo)
+			db.sendTo(q, m, raw, memo, false)
 		}
 	}
 	db.queueForAway(raw)
@@ -390,7 +390,7 @@ func (db *DB) relayGet(p *peer, m *message) {
 	db.reqMu.Unlock()
 	raw := db.wire(m)
 	for _, o := range others {
-		o.send(raw)
+		o.push(raw)
 	}
 }
 

@@ -22,10 +22,12 @@ type peer struct {
 
 	// Outgoing messages. The queue holds no memory while empty and grows
 	// only while messages wait, so idle peers are cheap.
-	outMu   sync.Mutex
-	out     [][]byte
-	outWake chan struct{} // capacity 1: something is queued
-	outRoom chan struct{} // closed when a full queue gets room again
+	outMu     sync.Mutex
+	out       [][]byte
+	outBytes  int           // bytes queued in out
+	fullSince time.Time     // when out last filled up, zero while it has room
+	outWake   chan struct{} // capacity 1: something is queued
+	outRoom   chan struct{} // closed when a full queue gets room again
 
 	mu        sync.Mutex
 	pid       string
@@ -46,11 +48,13 @@ type outbound struct {
 // maxQueue bounds the writes buffered for a disconnected peer.
 const maxQueue = 10_000
 
-// maxOut bounds the messages queued for a connected peer, and maxBatch the
-// messages sent together in one frame.
+// maxOut and maxOutBytes bound the messages queued for a connected peer,
+// and maxBatch the messages sent together in one frame. A send that must
+// not wait may queue past them, up to twice as much (see push).
 const (
-	maxOut   = 4096
-	maxBatch = 100
+	maxOut      = 4096
+	maxOutBytes = 4 << 20
+	maxBatch    = 100
 )
 
 // maxKeptFrame is the largest batch buffer writeLoop keeps for the next
@@ -278,8 +282,11 @@ func (p *peer) writeLoop() {
 	}
 }
 
-// send queues one encoded message. A peer that stays backed up for
-// slowPeer is disconnected rather than allowed to stall the rest of the mesh.
+// send queues one encoded message, waiting while the queue is full: for
+// the replies to a peer's own requests and for our own writes, where
+// waiting slows down whoever sends too fast. A peer that stays backed up
+// for slowPeer is disconnected rather than allowed to stall the rest of
+// the mesh.
 func (p *peer) send(raw []byte) {
 	if raw == nil {
 		return
@@ -287,13 +294,8 @@ func (p *peer) send(raw []byte) {
 	var timeout <-chan time.Time
 	for {
 		p.outMu.Lock()
-		if len(p.out) < maxOut {
-			p.out = append(p.out, raw)
-			p.outMu.Unlock()
-			select {
-			case p.outWake <- struct{}{}:
-			default:
-			}
+		if p.roomLocked() {
+			p.queueLocked(raw)
 			return
 		}
 		if p.outRoom == nil {
@@ -318,12 +320,59 @@ func (p *peer) send(raw []byte) {
 	}
 }
 
+// push queues one encoded message without ever waiting: for messages from
+// other peers passed on to p, so that one slow subscriber never delays a
+// writer and the rest of its subscribers. Past the queue's bounds the
+// message is still queued, so p misses nothing while it stays connected,
+// but p is disconnected once its queue has been full for slowPeer or is
+// twice over its bounds.
+func (p *peer) push(raw []byte) {
+	if raw == nil {
+		return
+	}
+	p.outMu.Lock()
+	if !p.roomLocked() {
+		now := time.Now()
+		if p.fullSince.IsZero() {
+			p.fullSince = now
+		}
+		if now.Sub(p.fullSince) > slowPeer || len(p.out) >= 2*maxOut || p.outBytes >= 2*maxOutBytes {
+			p.outMu.Unlock()
+			if p.ctx.Err() == nil {
+				p.db.log.Warn("gundb: peer too slow, disconnecting", "peer", p.conn.RemoteAddr())
+			}
+			p.close()
+			return
+		}
+	}
+	p.queueLocked(raw)
+}
+
+// roomLocked reports whether the queue is within its bounds. Callers hold
+// outMu.
+func (p *peer) roomLocked() bool { return len(p.out) < maxOut && p.outBytes < maxOutBytes }
+
+// queueLocked appends raw to the queue, unlocks outMu and wakes the write
+// loop.
+func (p *peer) queueLocked(raw []byte) {
+	p.out = append(p.out, raw)
+	p.outBytes += len(raw)
+	p.outMu.Unlock()
+	select {
+	case p.outWake <- struct{}{}:
+	default:
+	}
+}
+
 // next takes up to maxBatch queued messages, oldest first.
 func (p *peer) next() [][]byte {
 	p.outMu.Lock()
 	defer p.outMu.Unlock()
 	n := min(len(p.out), maxBatch)
 	batch := p.out[:n:n]
+	for _, raw := range batch {
+		p.outBytes -= len(raw)
+	}
 	if n == len(p.out) {
 		batch = p.out[:n] // drained: reuse may give the array back
 		p.out = nil
@@ -334,9 +383,12 @@ func (p *peer) next() [][]byte {
 		default:
 		}
 	}
-	if p.outRoom != nil {
-		close(p.outRoom)
-		p.outRoom = nil
+	if p.roomLocked() {
+		p.fullSince = time.Time{}
+		if p.outRoom != nil {
+			close(p.outRoom)
+			p.outRoom = nil
+		}
 	}
 	return batch
 }
@@ -535,6 +587,6 @@ func (db *DB) sendOwn(m *message, raw []byte) {
 	db.peersMu.Unlock()
 	memo := &fanout{}
 	for _, p := range peers {
-		db.sendTo(p, m, raw, memo)
+		db.sendTo(p, m, raw, memo, true)
 	}
 }
