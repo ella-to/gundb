@@ -2,6 +2,7 @@ package gundb
 
 import (
 	"context"
+	"hash/maphash"
 	"iter"
 	"strings"
 	"sync"
@@ -10,7 +11,13 @@ import (
 )
 
 // NewMemoryStore returns the in-memory Store that New uses by default.
-func NewMemoryStore() Store { return &memoryStore{nodes: map[string]*Node{}} }
+func NewMemoryStore() Store {
+	s := &memoryStore{seed: maphash.MakeSeed()}
+	for i := range s.shards {
+		s.shards[i].nodes = map[string]*Node{}
+	}
+	return s
+}
 
 var (
 	_ FieldReader    = (*memoryStore)(nil)
@@ -19,15 +26,30 @@ var (
 	_ ScanStore      = (*memoryStore)(nil)
 )
 
+// memoryStore keeps nodes in shards by soul, each with its own lock, so
+// that writes to different nodes from many cores don't queue on one lock.
 type memoryStore struct {
-	mu    sync.RWMutex
-	nodes map[string]*Node
+	shards [memShards]memShard
+	seed   maphash.Seed
 
-	idxMu sync.Mutex // taken inside mu, never the other way round
+	idxMu sync.Mutex // taken inside a shard's lock, never the other way round
 	idx   soulindex.Index
 }
 
-// added records a new soul in the index. Callers hold mu for writing.
+const memShards = 256
+
+type memShard struct {
+	mu    sync.RWMutex
+	nodes map[string]*Node
+	_     [96]byte // a cache line of its own (128 bytes on Apple's cores)
+}
+
+func (s *memoryStore) shard(soul string) *memShard {
+	return &s.shards[maphash.String(s.seed, soul)%memShards]
+}
+
+// added records a new soul in the index. Callers hold its shard's lock
+// for writing.
 func (s *memoryStore) added(soul string) {
 	s.idxMu.Lock()
 	s.idx.Add(soul)
@@ -42,46 +64,52 @@ func (s *memoryStore) SoulsBetween(_ context.Context, prefix, from, to string) (
 
 func (s *memoryStore) Scan(context.Context) iter.Seq2[*Node, error] {
 	return func(yield func(*Node, error) bool) {
-		s.mu.RLock()
-		nodes := make([]*Node, 0, len(s.nodes))
-		for _, n := range s.nodes {
-			nodes = append(nodes, n.Clone())
-		}
-		s.mu.RUnlock()
-		for _, n := range nodes {
-			if !yield(n, nil) {
-				return
+		for i := range s.shards { // one shard at a time, copied out of its lock
+			sh := &s.shards[i]
+			sh.mu.RLock()
+			nodes := make([]*Node, 0, len(sh.nodes))
+			for _, n := range sh.nodes {
+				nodes = append(nodes, n.Clone())
+			}
+			sh.mu.RUnlock()
+			for _, n := range nodes {
+				if !yield(n, nil) {
+					return
+				}
 			}
 		}
 	}
 }
 
 func (s *memoryStore) Get(_ context.Context, soul string) (*Node, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if n, ok := s.nodes[soul]; ok {
+	sh := s.shard(soul)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	if n, ok := sh.nodes[soul]; ok {
 		return n.Clone(), nil
 	}
 	return nil, nil
 }
 
 func (s *memoryStore) Put(_ context.Context, n *Node) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.nodes[n.Soul]; !ok {
+	sh := s.shard(n.Soul)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if _, ok := sh.nodes[n.Soul]; !ok {
 		s.added(n.Soul)
 	}
-	s.nodes[n.Soul] = n.Clone()
+	sh.nodes[n.Soul] = n.Clone()
 	return nil
 }
 
 func (s *memoryStore) PutFields(_ context.Context, soul string, changed *Node) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n, ok := s.nodes[soul]
+	sh := s.shard(soul)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	n, ok := sh.nodes[soul]
 	if !ok {
 		s.added(soul)
-		s.nodes[soul] = changed.Clone()
+		sh.nodes[soul] = changed.Clone()
 		return nil
 	}
 	for k, v := range changed.Fields {
@@ -91,9 +119,10 @@ func (s *memoryStore) PutFields(_ context.Context, soul string, changed *Node) e
 }
 
 func (s *memoryStore) GetFields(_ context.Context, soul string, fields []string) (*Node, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	stored, ok := s.nodes[soul]
+	sh := s.shard(soul)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	stored, ok := sh.nodes[soul]
 	if !ok {
 		return nil, nil
 	}
@@ -112,9 +141,10 @@ func (s *memoryStore) GetFields(_ context.Context, soul string, fields []string)
 // getFieldsOf returns the stored fields of soul that fields names, for a
 // merge, without building a list of names first. Never nil.
 func (s *memoryStore) getFieldsOf(soul string, fields map[string]Value) *Node {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	stored := s.nodes[soul]
+	sh := s.shard(soul)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	stored := sh.nodes[soul]
 	n := &Node{Soul: soul, Fields: make(map[string]Value, len(fields)), States: make(map[string]float64, len(fields))}
 	if stored == nil {
 		return n
@@ -129,30 +159,35 @@ func (s *memoryStore) getFieldsOf(soul string, fields map[string]Value) *Node {
 
 // getField reads one field without copying the node, for reader.field.
 func (s *memoryStore) getField(soul, field string) Value {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if n := s.nodes[soul]; n != nil {
+	sh := s.shard(soul)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	if n := sh.nodes[soul]; n != nil {
 		return n.Fields[field]
 	}
 	return nil
 }
 
 func (s *memoryStore) ListSouls(_ context.Context, prefix string) ([]string, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	var souls []string
-	for soul := range s.nodes {
-		if strings.HasPrefix(soul, prefix) {
-			souls = append(souls, soul)
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		for soul := range sh.nodes {
+			if strings.HasPrefix(soul, prefix) {
+				souls = append(souls, soul)
+			}
 		}
+		sh.mu.RUnlock()
 	}
 	return souls, nil
 }
 
 // HasLive implements LiveReader without copying the node.
 func (s *memoryStore) HasLive(_ context.Context, soul string, skip []string) (bool, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	n, ok := s.nodes[soul]
+	sh := s.shard(soul)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	n, ok := sh.nodes[soul]
 	return ok && HasLiveField(n, skip), nil
 }
