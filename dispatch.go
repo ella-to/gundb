@@ -178,7 +178,7 @@ func (db *DB) putDone(p *peer, m *message, changed graph, stale bool, err error)
 	raw := db.wire(m)
 	memo := &fanout{}
 	for _, q := range db.recipients(changed) {
-		if q != p && !m.sentTo(q.getPID()) {
+		if q != p && !m.sentToPeer(q) {
 			db.sendTo(q, m, raw, memo)
 		}
 	}
@@ -352,7 +352,7 @@ func deref(s *string) string {
 func (db *DB) relayGet(p *peer, m *message) {
 	var others []*peer
 	for _, o := range db.askFor(m.Get) {
-		if o != p && !m.sentTo(o.getPID()) {
+		if o != p && !m.sentToPeer(o) {
 			others = append(others, o)
 		}
 	}

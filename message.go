@@ -58,6 +58,12 @@ func (m *message) errText() string {
 	return string(m.Err)
 }
 
+// sentToPeer is sentTo for q's PID, without locking q to read its PID
+// when the message has no "><" hint, which is the usual case.
+func (m *message) sentToPeer(q *peer) bool {
+	return m.Sent != "" && m.sentTo(q.getPID())
+}
+
 // sentTo reports whether the "><" hint says pid already has this message.
 func (m *message) sentTo(pid string) bool {
 	if m.Sent == "" || pid == "" {
