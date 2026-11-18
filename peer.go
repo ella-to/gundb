@@ -231,7 +231,7 @@ func (p *peer) writeLoop() {
 	defer t.Stop()
 	// One timer for every send, which closes the peer if a send takes too
 	// long: no context and timer to allocate per frame.
-	deadline := time.AfterFunc(sendTimeout, p.close)
+	deadline := time.AfterFunc(p.db.sendTimeout, p.close)
 	deadline.Stop()
 	defer deadline.Stop()
 	// A batch is joined into one buffer, reused from frame to frame: Send
@@ -271,7 +271,7 @@ func (p *peer) writeLoop() {
 				}
 			}
 		}
-		deadline.Reset(sendTimeout)
+		deadline.Reset(p.db.sendTimeout)
 		err := p.conn.Send(context.Background(), frame)
 		p.reuse(batch)
 		if !deadline.Stop() { // the timer fired: the send took too long
@@ -306,7 +306,7 @@ func (p *peer) send(raw []byte) {
 		room := p.outRoom
 		p.outMu.Unlock()
 		if timeout == nil {
-			t := time.NewTimer(slowPeer)
+			t := time.NewTimer(p.db.slowPeer)
 			defer t.Stop()
 			timeout = t.C
 		}
@@ -338,7 +338,7 @@ func (p *peer) push(raw []byte) {
 		if p.fullSince.IsZero() {
 			p.fullSince = now
 		}
-		if now.Sub(p.fullSince) > slowPeer || len(p.out) >= 2*maxOut || p.outBytes >= 2*maxOutBytes {
+		if now.Sub(p.fullSince) > p.db.slowPeer || len(p.out) >= 2*maxOut || p.outBytes >= 2*maxOutBytes {
 			p.outMu.Unlock()
 			if p.ctx.Err() == nil {
 				p.db.log.Warn("gundb: peer too slow, disconnecting", "peer", p.conn.RemoteAddr())

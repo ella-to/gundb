@@ -116,12 +116,9 @@ func TestPeerQueueOrderAndBatches(t *testing.T) {
 }
 
 func TestSlowPeerIsDisconnected(t *testing.T) {
-	old := slowPeer
-	slowPeer = 50 * time.Millisecond
-	defer func() { slowPeer = old }()
-
 	conn := newFakeConn(true)
 	p := newTestPeer(t, conn)
+	p.db.slowPeer = 50 * time.Millisecond
 	go p.writeLoop()
 	for range maxOut + maxBatch + 1 { // more than fits, even after one batch is taken
 		p.send([]byte("1"))
@@ -136,10 +133,8 @@ func TestSlowPeerIsDisconnected(t *testing.T) {
 // TestSendTimeoutDropsPeer checks that a frame that can't be sent within
 // sendTimeout disconnects the peer, and that sends within it don't.
 func TestSendTimeoutDropsPeer(t *testing.T) {
-	old := sendTimeout
-	sendTimeout = 50 * time.Millisecond
-	defer func() { sendTimeout = old }()
 	db := newDB(t)
+	db.sendTimeout = 50 * time.Millisecond
 	start := func(conn transport.Conn) *peer {
 		ctx, cancel := context.WithCancel(db.ctx)
 		t.Cleanup(cancel)
@@ -198,7 +193,7 @@ func TestSlowSubscriberDoesNotDelayWriter(t *testing.T) {
 		}
 		db.handle(writer, &msgs[0])
 	}
-	if took := time.Since(start); took > slowPeer/2 {
+	if took := time.Since(start); took > db.slowPeer/2 {
 		t.Errorf("%d puts took %s with a stalled subscriber", 3*maxOut, took)
 	}
 	select {

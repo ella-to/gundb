@@ -141,7 +141,10 @@ type DB struct {
 	wait   time.Duration
 	beat   time.Duration // heartbeatEvery, read once in New
 	pong   time.Duration // pongWait, read once in New
-	log    *slog.Logger
+	// sendTimeout and slowPeer, read once in New: tests change them, and a
+	// peer's loops must not race with the next test.
+	sendTimeout, slowPeer time.Duration
+	log                   *slog.Logger
 
 	state *stateGen
 	dup   *dup
@@ -240,16 +243,18 @@ func New(opts ...Options) *DB {
 		beat:   heartbeatEvery,
 		pong:   pongWait,
 
-		log:      o.Logger,
-		state:    newStateGen(),
-		dup:      newDup(0),
-		ctx:      ctx,
-		cancel:   cancel,
-		peers:    map[*peer]struct{}{},
-		changed:  make(chan struct{}),
-		pending:  map[string]*request{},
-		interest: map[interestKey]*interest{},
-		left:     map[string]time.Time{},
+		sendTimeout: sendTimeout,
+		slowPeer:    slowPeer,
+		log:         o.Logger,
+		state:       newStateGen(),
+		dup:         newDup(0),
+		ctx:         ctx,
+		cancel:      cancel,
+		peers:       map[*peer]struct{}{},
+		changed:     make(chan struct{}),
+		pending:     map[string]*request{},
+		interest:    map[interestKey]*interest{},
+		left:        map[string]time.Time{},
 
 		fieldInterest: map[string]int{},
 		watchers:      map[string]map[*watcher]struct{}{},
