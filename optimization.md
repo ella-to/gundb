@@ -2,7 +2,9 @@
 
 This document proposes the next round of optimizations for gundb as a relay for a high-traffic network, ranks them from easy wins to not worth doing, and gives a plan to stress test the result. It is written so that another engineer or LLM can pick up any item and implement it without the original investigation.
 
-It continues from [report.md](report.md), which covers the 14 optimizations already made. Nothing in this document has been implemented in the repository. Where a number is marked "prototype", the change was built and measured in a scratch copy and then thrown away.
+It continues from [report.md](report.md), which covers the 14 optimizations already made. Where a number is marked "prototype", the change was built and measured in a scratch copy and then thrown away.
+
+**Status:** E1–E5, E6 part 1, E8–E11, M1–M6 are implemented on the branch `optimize`. E6 part 2, E7 and M7 part 1 were built and dropped, since they measured no gain. E12 was measured first and not done. The rest is not started. The results, and why each item was kept or dropped, are in [report.md](report.md#round-2-the-relay-under-load).
 
 ## Contents
 

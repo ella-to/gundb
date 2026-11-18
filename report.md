@@ -2,6 +2,8 @@
 
 This report covers 14 optimizations of gundb, and the `--obf` feature. Each optimization was built, tested, measured against the code before it, and committed on its own on the branch `optimizations`.
 
+A second round, on a relay with many connected clients, follows in [Round 2: the relay under load](#round-2-the-relay-under-load). Its plan is [optimization.md](optimization.md).
+
 ## Contents
 
 - [Summary](#summary)
@@ -11,6 +13,7 @@ This report covers 14 optimizations of gundb, and the `--obf` feature. Each opti
 - [The --obf feature](#the---obf-feature)
 - [What did not improve](#what-did-not-improve)
 - [Reproduce](#reproduce)
+- [Round 2: the relay under load](#round-2-the-relay-under-load)
 
 ## Summary
 
@@ -431,3 +434,72 @@ benchstat old.txt new.txt
 ```
 
 The benchmarks added for this work are in `bench_opt_test.go`, `storage/pebblestore/bench_opt_test.go`, `transport/ws/bench_test.go` and `sealed_test.go`. On `main` only the ones that existed before run.
+
+## Round 2: the relay under load
+
+The items of [optimization.md](optimization.md), on the branch `optimize`. Each was measured before and after: micro-benchmarks with `benchstat` (6 or more runs), and for anything on the socket path the load test on Linux (a VM on an M4 Max, 16 CPUs, the relay at `GOMAXPROCS=8`, 10,000 users), 2 to 4 rounds interleaved with the build before it, comparing relay CPU per operation (`loadtest` now prints it). A change was kept when it clearly improved what it targets and nothing else got worse; the others were dropped.
+
+### Original code against final code
+
+Load test, 10,000 users, mean of 3 interleaved rounds:
+
+| | Before | After | Change |
+|---|--:|--:|--:|
+| Relay CPU per write | 22.8 µs | 17.1 µs | −25% |
+| Relay CPU per read | 22.7 µs | 18.1 µs | −20% |
+| Relay CPU per fan-out delivery | 10.8 µs | 9.8 µs | −9% |
+| Memory per idle connection (Go memory) | 34.5 KiB | 26.1 KiB | −24% |
+| Live heap per idle connection | 17.9 KiB | 15.3 KiB | −15% |
+| Goroutines per idle connection | 3 | 1 | |
+| Writes per second (same load generator) | 176,000 | 394,000 | 2.2× |
+| Reads per second | 235,000 | 376,000 | 1.6× |
+| Write latency p99 | 134 ms | 63 ms | |
+
+These exclude `--gc-percent`: `gundb server` under a memory limit runs with `GOGC=400`, which alone took relay CPU per write −9% and per read −6% in the same test.
+
+### Kept
+
+| Item | Change | Measured |
+|---|---|---|
+| E1 | Reads and writes get a context that is never cancelled; a peer is closed with `CloseNow` (`transport.Aborter`) | CPU per write and per read −4.5%; heap per connection −0.7 KiB |
+| E2 | A peer's queue array is kept between batches | `BenchmarkFanout` 1,064 → 63 allocations per update |
+| E3 | No lock on each recipient to read a PID that is not needed | `BenchmarkFanout` on Linux −4% |
+| E4 | `js.plain` checks eight bytes per step | 100-byte string 49 → 12 ns; CPU per read −2.7% |
+| E5 | Encoding builds no key lists, into a pooled buffer | `BenchmarkEncodeWire` 509 → 402 ns, 9 → 1 allocations; CPU per read −7% |
+| E6 (part 1) | A decoded node uses its states map instead of a copy | `ReadFrame/single` −6%, 33 → 31 allocations |
+| E8 | `gundb server --memory-limit` (default 80% of the container's limit) and `--gc-percent` (400 under a limit) | CPU per write −9%, per read −6% |
+| E9 | Messages passed on to a peer never make the sender wait; a peer over its bounds (now also 4 MiB) for `slowPeer`, or twice over, is dropped | 12,288 puts with one stalled subscriber: 5.1 s → 0.07 s |
+| E10 | `Once` starts no goroutine for links already fetched | `BenchmarkOnceLocal` −40% |
+| E11 | `toTree` decodes with `encoding/json/v2` | `BenchmarkPutLocal` −9%, `BenchmarkSet` −12% |
+| M1 | The memory store in 256 shards, subscriptions in 64, the dialled peers in an atomic snapshot, no watcher lock without watchers | `BenchmarkHandlePutParallel` at 8 cores 2.2 µs → 0.72 µs; load test throughput about 2× |
+| M2 | The message ID table holds no pointers: 32-bit times and 32-bit peer handles | 55.8 → 37.8 bytes per ID; GC time over a million IDs −35% |
+| M3 | A get is answered straight from the stored node, for peers without read rules | `BenchmarkGetNode` −15%, one field −26%; CPU per read −4% |
+| M4 | The read loop sends the peer's replies itself after each frame | CPU per write and per read −6% |
+| M5 | `Options.FlushDelay`, `gundb server --flush-delay` (off by default) | 1,000 subscribers, 200 updates/s, 20 ms: CPU per delivery 5.0 → 2.8 µs, for 14 ms more latency |
+| M6 | Pings from a sweeper (one per DB), a write loop only while something is queued | 34.5 → 26 KiB and 3 → 1 goroutine per idle connection |
+
+Two fixes came out of the testing:
+
+- **`Close` waits for every connection.** A connection served by `ServeHTTP` outlives an `http.Server` close because it is hijacked, and its `run` could add to `db.wg` after `Close` began waiting on it, which `sync.WaitGroup` forbids.
+- **Tests no longer race on `sendTimeout` and `slowPeer`.** The DB now copies them in `New`. The race was already on `main`, about 1 run in 100 with `-race`.
+
+### Dropped or not done
+
+| Item | Why |
+|---|---|
+| E6 (part 2), interning names and souls | Allocations per put fell from 52 to 38, but time did not change: CPU per write in the load test was the same (21.3 against 21.4 µs), and `HandlePutLargeNode` was 4% slower. |
+| E7, a cache line per merge lock | No change, before or after the global locks were removed (−1% at 16 cores). |
+| E12, the non-crypto part of verifying a signature | Measured first: on Linux `ecdsa.Verify` is 96% of `BenchmarkCheckSEA`, so the ceiling is 4%, not the 35% the plan assumed from a macOS profile. |
+| M7 (part 1), no map write in `want` for a known soul | No measurable change. |
+| M7 (part 2), M8, M9, H1–H5 | Not started. M7 and M8 change behavior (dropping old subscriptions; trusting a cluster peer's signatures), H1 adds a WebSocket library, H2 is a refactor of the merge path. Each needs a decision first. |
+
+### What the load test still shows
+
+- **Reading a frame costs about 19% of relay CPU in the WebSocket library.** Most of it is the `read` system call and parking the goroutine while it waits for data (`bufio.fill`). The library's per-read context callback is still about 3%, even with a context that is never cancelled. Only an event-driven transport (H1) removes these.
+- **Writing a frame costs about 17%**, mostly the `write` system call. `FlushDelay` reduces it for fan-out.
+- **Reading the stored fields before a merge (`getFieldsOf`) is 9% of write CPU.** It builds a node with two maps for each put; H2 removes it.
+- **Throughput rose without the relay using more of its cores.** It went from 4 to 6.7 of its 8 cores, so the load generator is still close to being the limit.
+
+### Not part of this round
+
+`GOOS=js` builds of the core fail on `main` as well: `transport/ws` sets `websocket.DialOptions.CompressionMode`, which the library does not define for `js/wasm`.
