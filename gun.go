@@ -178,6 +178,7 @@ type DB struct {
 
 	watchMu  sync.Mutex
 	watchers map[string]map[*watcher]struct{}
+	watched  atomic.Int64 // len(watchers), read without watchMu by notify
 
 	subs     [subShards]subShard // soul -> peers that asked for it, by soul hash
 	subsSeed maphash.Seed

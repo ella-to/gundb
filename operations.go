@@ -970,6 +970,7 @@ func (db *DB) rewatch(w *watcher, souls map[string]bool) []string {
 		}
 	}
 	w.souls = souls
+	db.watched.Store(int64(len(db.watchers)))
 	return added
 }
 
@@ -996,11 +997,14 @@ func (db *DB) watchDelta(w *watcher, delta map[string]bool) []string {
 			}
 		}
 	}
+	db.watched.Store(int64(len(db.watchers)))
 	return added
 }
 
 func (db *DB) notify(changed graph) {
-	if len(changed) == 0 {
+	// The usual case on a relay: nothing watched here, and no lock to
+	// take for every write to learn it.
+	if len(changed) == 0 || db.watched.Load() == 0 {
 		return
 	}
 	db.watchMu.Lock()
