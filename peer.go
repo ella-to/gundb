@@ -99,6 +99,11 @@ func (db *DB) run(rules context.Context, conn transport.Conn, o *outbound) {
 		conn.Close()
 		return
 	}
+	// Close waits for the connection to end. Added under peersMu after
+	// the check, so never after Close began to wait: what run starts on
+	// db.wg below is then added while the count is above zero.
+	db.wg.Add(1)
+	defer db.wg.Done()
 	db.addPeerLocked(p)
 	var queued [][]byte
 	if o != nil {
