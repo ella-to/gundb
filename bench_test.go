@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"ella.to/gundb/sea"
@@ -97,6 +98,37 @@ func BenchmarkHandlePut(b *testing.B) {
 		}
 		db.handle(p, &msgs[0])
 	}
+}
+
+// BenchmarkHandlePutParallel is BenchmarkHandlePut from many peers at
+// once, each writing its own node: how the write path scales with cores.
+// Run it with -cpu 1,4,8,16.
+func BenchmarkHandlePutParallel(b *testing.B) {
+	db := New()
+	defer db.Close()
+	var next atomic.Int64
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		g := strconv.FormatInt(next.Add(1), 10)
+		conn := &discardConn{*newFakeConn(false)}
+		ctx, cancel := context.WithCancel(db.ctx)
+		defer cancel()
+		p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+		go p.writeLoop()
+		base := strings.ReplaceAll(putFrame, "users/alice", "users/u"+g)
+		i := 0
+		for pb.Next() {
+			i++
+			frame := strings.ReplaceAll(base, "1700000000000", strconv.Itoa(1700000000000+i))
+			frame = strings.Replace(frame, "J0XPPtCHI", g+"-"+strconv.Itoa(i), 1)
+			msgs, err := readFrame([]byte(frame))
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			db.handle(p, &msgs[0])
+		}
+	})
 }
 
 func BenchmarkPutLocal(b *testing.B) {
