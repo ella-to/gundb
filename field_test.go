@@ -44,7 +44,7 @@ func TestResubscribeAsksForFields(t *testing.T) {
 	conn := newFakeConn(false)
 	pctx, cancel := context.WithCancel(db.ctx)
 	defer cancel()
-	p := &peer{db: db, conn: conn, ctx: pctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+	p := &peer{db: db, conn: conn, ctx: pctx, cancel: cancel, wants: map[string]bool{}}
 	go p.writeLoop()
 	db.resubscribe(p)
 	msgs, err := readFrame(<-conn.frames)

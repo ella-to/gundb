@@ -60,20 +60,20 @@ func newTestPeer(t *testing.T, conn transport.Conn) *peer {
 	t.Cleanup(func() { db.Close() })
 	ctx, cancel := context.WithCancel(db.ctx)
 	t.Cleanup(cancel)
-	return &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+	return &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 }
 
 func TestPeerQueueOrderAndBatches(t *testing.T) {
 	conn := newFakeConn(false)
 	p := newTestPeer(t, conn)
 	const n = 250
+	p.writing = true // as if a write loop were busy: the queue fills
 	for i := range n {
 		p.send([]byte(strconv.Itoa(i)))
 	}
 	if p.out == nil || len(p.out) != n {
 		t.Fatalf("queued %d, want %d", len(p.out), n)
 	}
-	p.db.beat = 50 * time.Millisecond
 	go p.writeLoop()
 
 	var got []int
@@ -99,9 +99,10 @@ func TestPeerQueueOrderAndBatches(t *testing.T) {
 		}
 	}
 	// A drained queue may keep its array for the next message, but not
-	// past a heartbeat: an idle peer holds no queue memory.
+	// past a sweep: an idle peer holds no queue memory.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
+		p.sweep()
 		p.outMu.Lock()
 		out := p.out
 		p.outMu.Unlock()
@@ -138,7 +139,7 @@ func TestSendTimeoutDropsPeer(t *testing.T) {
 	start := func(conn transport.Conn) *peer {
 		ctx, cancel := context.WithCancel(db.ctx)
 		t.Cleanup(cancel)
-		p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+		p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 		go p.writeLoop()
 		return p
 	}
@@ -172,7 +173,7 @@ func TestSlowSubscriberDoesNotDelayWriter(t *testing.T) {
 	subscriber := func(conn transport.Conn) *peer {
 		ctx, cancel := context.WithCancel(db.ctx)
 		t.Cleanup(cancel)
-		p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+		p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 		go p.writeLoop()
 		p.want("users/alice")
 		return p

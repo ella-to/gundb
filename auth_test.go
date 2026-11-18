@@ -255,7 +255,7 @@ func TestCanReadPerUserInFanout(t *testing.T) {
 		conn := newFakeConn(false)
 		ctx, cancel := context.WithCancel(db.ctx)
 		t.Cleanup(cancel)
-		p := &peer{db: db, conn: conn, rules: withSession(ctx, &session{user: user}), ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+		p := &peer{db: db, conn: conn, rules: withSession(ctx, &session{user: user}), ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 		go p.writeLoop()
 		p.want("news")
 		p.want("secret")
@@ -272,7 +272,7 @@ func TestCanReadPerUserInFanout(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(db.ctx)
 	defer cancel()
-	db.handle(&peer{db: db, conn: writer, rules: withSession(ctx, &session{user: "writer"}), ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}, &msgs[0])
+	db.handle(&peer{db: db, conn: writer, rules: withSession(ctx, &session{user: "writer"}), ctx: ctx, cancel: cancel, wants: map[string]bool{}}, &msgs[0])
 
 	souls := func(conn *fakeConn) []string {
 		t.Helper()

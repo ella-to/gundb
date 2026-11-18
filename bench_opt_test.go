@@ -20,7 +20,7 @@ func benchPeer(b *testing.B, db *DB, register bool) *peer {
 	ctx, cancel := context.WithCancel(db.ctx)
 	b.Cleanup(cancel)
 	p := &peer{db: db, conn: &discardConn{*newFakeConn(false)}, ctx: ctx, cancel: cancel, id: randomID(16),
-		outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+		wants: map[string]bool{}}
 	go p.writeLoop()
 	if register {
 		db.peersMu.Lock()
@@ -376,7 +376,7 @@ func BenchmarkGetLargeNode(b *testing.B) {
 	conn := &sizeConn{fakeConn: *newFakeConn(false)}
 	ctx, cancel := context.WithCancel(db.ctx)
 	defer cancel()
-	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 	go p.writeLoop()
 	b.ReportAllocs()
 	i := 0

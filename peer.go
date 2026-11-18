@@ -27,12 +27,16 @@ type peer struct {
 	out       [][]byte
 	outBytes  int           // bytes queued in out
 	fullSince time.Time     // when out last filled up, zero while it has room
-	outWake   chan struct{} // capacity 1: something is queued
 	outRoom   chan struct{} // closed when a full queue gets room again
+	writing   bool          // a write loop is running
 	// inFrame is set while the read loop handles a frame: what is queued
-	// meanwhile wakes no one, the read loop sends it after (flushOwn).
+	// meanwhile starts no write loop, the read loop sends it after
+	// (flushOwn).
 	inFrame atomic.Bool
+	beatDue atomic.Bool // the sweeper asks for a heartbeat
+	sent    atomic.Bool // a frame was sent since the last sweep
 	pinging atomic.Bool // a ping is waiting for its pong
+	slot    int         // the sweeper's slot; under db.peersMu
 
 	wmu      sync.Mutex  // held while a frame is written to conn
 	wbuf     []byte      // the buffer batches are joined in; under wmu
@@ -83,7 +87,7 @@ func (db *DB) run(rules context.Context, conn transport.Conn, o *outbound) {
 		rules = context.Background()
 	}
 	ctx, cancel := context.WithCancel(db.ctx)
-	p := &peer{db: db, conn: conn, origin: o, rules: rules, id: randomID(16), outWake: make(chan struct{}, 1), ctx: ctx, cancel: cancel,
+	p := &peer{db: db, conn: conn, origin: o, rules: rules, id: randomID(16), ctx: ctx, cancel: cancel,
 		handshake: make(chan struct{}), wants: map[string]bool{}}
 	// Closing the peer is the only way its reads and writes are
 	// interrupted: they are given no context to cancel (see readLoop).
@@ -108,7 +112,6 @@ func (db *DB) run(rules context.Context, conn transport.Conn, o *outbound) {
 		db.onConnect(p.rules, p.info())
 	}
 
-	go p.writeLoop()
 	if o == nil {
 		// Like mesh.hi in the reference, the accepting side opens the DAM handshake.
 		db.reply(p, &message{Dam: "?", PID: db.pid})
@@ -148,6 +151,9 @@ func (db *DB) run(rules context.Context, conn transport.Conn, o *outbound) {
 // Callers hold peersMu.
 func (db *DB) addPeerLocked(p *peer) {
 	db.peers[p] = struct{}{}
+	p.slot = db.nextSlot
+	db.nextSlot = (db.nextSlot + 1) % sweepSlots
+	db.slots[p.slot][p] = struct{}{}
 	if p.reads() {
 		db.reading++
 	}
@@ -161,6 +167,7 @@ func (db *DB) removePeerLocked(p *peer) {
 		return
 	}
 	delete(db.peers, p)
+	delete(db.slots[p.slot], p)
 	if p.reads() {
 		db.reading--
 	}
@@ -177,13 +184,43 @@ func (p *peer) info() PeerInfo {
 	return info
 }
 
+// sweepSlots is how many groups the sweeper splits peers into: it visits
+// one group every heartbeat/sweepSlots, so each peer once per heartbeat,
+// and the work is spread over the heartbeat instead of all at once.
+const sweepSlots = 10
+
+// sweepPeers runs the timers of every connection, from one goroutine per
+// DB instead of tickers and goroutines per connection: see peer.sweep.
+func (db *DB) sweepPeers() {
+	t := time.NewTicker(db.beat / sweepSlots)
+	defer t.Stop()
+	var peers []*peer
+	for slot := 0; ; slot = (slot + 1) % sweepSlots {
+		select {
+		case <-db.ctx.Done():
+			return
+		case <-t.C:
+		}
+		db.peersMu.Lock()
+		peers = peers[:0]
+		for p := range db.slots[slot] {
+			peers = append(peers, p)
+		}
+		db.peersMu.Unlock()
+		for _, p := range peers {
+			p.sweep()
+		}
+		clear(peers) // keep no peer alive until the next round
+	}
+}
+
 // ping checks, from its own short-lived goroutine, that the peer still
 // answers, and closes the connection if no pong comes back in time.
 // Heartbeat frames alone cannot do this: a write to a vanished peer still
 // succeeds into the OS buffer, and browser GUN clients send no heartbeats
 // to watch for. Every browser and the ws package of Node answer pings on
-// their own. The write loop calls it every heartbeat; no second ping
-// starts while one waits.
+// their own. The sweeper calls it every heartbeat; no second ping starts
+// while one waits.
 func (p *peer) ping() {
 	pinger, ok := p.conn.(transport.Pinger)
 	if !ok || p.pinging.Swap(true) {
@@ -230,35 +267,27 @@ func (p *peer) readLoop() {
 	}
 }
 
-// writeLoop sends queued messages, batching whatever has piled up into one
-// JSON array frame the way the reference mesh does, plus heartbeats. The
-// read loop sends p's replies itself when it can (see flushOwn).
+// writeLoop sends what is queued, batching whatever has piled up into one
+// JSON array frame the way the reference mesh does, and the heartbeat when
+// one is due. It runs only while there is something to send: queueing
+// starts it (kickLocked) and it ends once the queue is empty, so an idle
+// peer has no goroutine for writing. The read loop sends p's replies
+// itself when it can (see flushOwn).
 func (p *peer) writeLoop() {
-	t := time.NewTicker(p.db.beat)
-	defer t.Stop()
-	defer p.stopDeadline()
 	for {
+		p.wmu.Lock()
+		batch, beat := p.take()
 		var err error
-		select {
-		case <-p.ctx.Done():
-			return
-		case <-t.C:
-			p.ping()
-			p.wmu.Lock()
-			p.outMu.Lock()
-			if len(p.out) == 0 {
-				p.out = nil // idle: let the spare array go
-			}
-			p.outMu.Unlock()
+		switch {
+		case len(batch) > 0:
+			err = p.writeLocked(batch)
+		case beat:
 			err = p.writeFrameLocked(heartbeat)
+		default: // nothing left: take let the loop go
 			p.wmu.Unlock()
-		case <-p.outWake:
-			p.wmu.Lock()
-			if batch := p.next(true); len(batch) > 0 {
-				err = p.writeLocked(batch)
-			}
-			p.wmu.Unlock()
+			return
 		}
+		p.wmu.Unlock()
 		if err != nil {
 			p.close()
 			return
@@ -266,11 +295,26 @@ func (p *peer) writeLoop() {
 	}
 }
 
+// take returns the next batch to send, or whether a heartbeat is due if
+// nothing is queued. With neither, it marks the write loop as ended.
+func (p *peer) take() (batch [][]byte, beat bool) {
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	if len(p.out) > 0 {
+		p.beatDue.Store(false) // what is sent now is as good
+		return p.nextLocked(), false
+	}
+	if p.beatDue.Swap(false) {
+		return nil, true
+	}
+	p.writing = false
+	return nil, false
+}
+
 // flushOwn sends what was queued for p while its read loop handled a
 // frame, from the read loop itself if no write is in progress: an ack then
-// costs no wake-up of the write loop. A read loop blocked here stops
-// reading p, which is the backpressure p's own replies call for;
-// sendTimeout bounds it.
+// costs no goroutine. A read loop blocked here stops reading p, which is
+// the backpressure p's own replies call for; sendTimeout bounds it.
 func (p *peer) flushOwn() {
 	p.outMu.Lock()
 	empty := len(p.out) == 0
@@ -279,12 +323,16 @@ func (p *peer) flushOwn() {
 		return
 	}
 	if !p.wmu.TryLock() {
-		p.wake() // the write loop is writing: it sends the rest
+		p.outMu.Lock()
+		p.kickLocked() // someone is writing: a write loop sends the rest
+		p.outMu.Unlock()
 		return
 	}
 	defer p.wmu.Unlock()
 	for {
-		batch := p.next(false)
+		p.outMu.Lock()
+		batch := p.nextLocked()
+		p.outMu.Unlock()
 		if len(batch) == 0 {
 			return
 		}
@@ -292,6 +340,22 @@ func (p *peer) flushOwn() {
 			p.close()
 			return
 		}
+	}
+}
+
+// sweep is called for every peer once per heartbeat (see DB.sweepPeers):
+// it pings the peer, sends a heartbeat if nothing else was sent since the
+// last sweep, and lets go of an idle queue's spare array.
+func (p *peer) sweep() {
+	p.ping()
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	if len(p.out) == 0 && !p.writing {
+		p.out = nil
+	}
+	if !p.sent.Swap(false) {
+		p.beatDue.Store(true)
+		p.kickLocked()
 	}
 }
 
@@ -332,15 +396,8 @@ func (p *peer) writeFrameLocked(frame []byte) error {
 	if !p.deadline.Stop() { // the timer fired: the send took too long
 		err = context.DeadlineExceeded
 	}
+	p.sent.Store(true)
 	return err
-}
-
-func (p *peer) stopDeadline() {
-	p.wmu.Lock()
-	defer p.wmu.Unlock()
-	if p.deadline != nil {
-		p.deadline.Stop()
-	}
 }
 
 // send queues one encoded message, waiting while the queue is full: for
@@ -363,8 +420,8 @@ func (p *peer) send(raw []byte) {
 			p.outRoom = make(chan struct{})
 		}
 		room := p.outRoom
+		p.kickLocked() // even from the read loop: nobody else would make room
 		p.outMu.Unlock()
-		p.wake() // even from the read loop: nobody else would make room
 		if timeout == nil {
 			t := time.NewTimer(p.db.slowPeer)
 			defer t.Stop()
@@ -414,33 +471,30 @@ func (p *peer) push(raw []byte) {
 // outMu.
 func (p *peer) roomLocked() bool { return len(p.out) < maxOut && p.outBytes < maxOutBytes }
 
-// queueLocked appends raw to the queue, unlocks outMu and wakes the write
-// loop, unless the read loop is handling a frame: it sends the queue after.
-// inFrame is read under outMu, after the append, so flushOwn either sees
-// raw or the wake happens.
+// queueLocked appends raw to the queue, starts a write loop if none runs,
+// and unlocks outMu. While the read loop handles a frame it starts none:
+// the read loop sends the queue after. inFrame is read under outMu, after
+// the append, so flushOwn either sees raw or a write loop is started.
 func (p *peer) queueLocked(raw []byte) {
 	p.out = append(p.out, raw)
 	p.outBytes += len(raw)
-	later := p.inFrame.Load()
+	if !p.inFrame.Load() {
+		p.kickLocked()
+	}
 	p.outMu.Unlock()
-	if !later {
-		p.wake()
+}
+
+// kickLocked starts a write loop if none is running. Callers hold outMu.
+func (p *peer) kickLocked() {
+	if !p.writing && p.ctx.Err() == nil {
+		p.writing = true
+		go p.writeLoop()
 	}
 }
 
-// wake tells the write loop that something is queued.
-func (p *peer) wake() {
-	select {
-	case p.outWake <- struct{}{}:
-	default:
-	}
-}
-
-// next takes up to maxBatch queued messages, oldest first. With more set,
-// it wakes the write loop for what is left.
-func (p *peer) next(more bool) [][]byte {
-	p.outMu.Lock()
-	defer p.outMu.Unlock()
+// nextLocked takes up to maxBatch queued messages, oldest first. Callers
+// hold outMu.
+func (p *peer) nextLocked() [][]byte {
 	n := min(len(p.out), maxBatch)
 	batch := p.out[:n:n]
 	for _, raw := range batch {
@@ -451,9 +505,6 @@ func (p *peer) next(more bool) [][]byte {
 		p.out = nil
 	} else {
 		p.out = p.out[n:]
-		if more {
-			p.wake()
-		}
 	}
 	if p.roomLocked() {
 		p.fullSince = time.Time{}
@@ -466,8 +517,8 @@ func (p *peer) next(more bool) [][]byte {
 }
 
 // reuse gives the array of a sent batch back to the queue if the queue is
-// still empty, so the next send does not allocate one. writeLoop lets it
-// go on the next heartbeat if the peer stays idle.
+// still empty, so the next send does not allocate one. The sweeper lets it
+// go if the peer stays idle.
 func (p *peer) reuse(batch [][]byte) {
 	if cap(batch) == 0 || cap(batch) > 256 {
 		return

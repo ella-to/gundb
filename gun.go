@@ -165,7 +165,10 @@ type DB struct {
 	writing  int // connected peers we write to
 	outbound []*outbound
 	links    atomic.Pointer[links] // see linksChangedLocked
-	changed  chan struct{}         // closed and replaced whenever connectivity changes
+
+	slots    [sweepSlots]map[*peer]struct{} // see sweepPeers; under peersMu
+	nextSlot int
+	changed  chan struct{} // closed and replaced whenever connectivity changes
 
 	reqMu   sync.Mutex
 	pending map[string]*request
@@ -278,7 +281,11 @@ func New(opts ...Options) *DB {
 		}
 	}
 	db.links.Store(&links{})
+	for i := range db.slots {
+		db.slots[i] = map[*peer]struct{}{}
+	}
 	db.wg.Go(db.sweepInterest)
+	db.wg.Go(db.sweepPeers)
 	for _, url := range o.Peers {
 		db.Connect(url)
 	}

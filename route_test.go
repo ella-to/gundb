@@ -15,7 +15,7 @@ func routePeer(t *testing.T, db *DB, dialled bool) (*peer, *fakeConn) {
 	conn := newFakeConn(false)
 	ctx, cancel := context.WithCancel(db.ctx)
 	t.Cleanup(cancel)
-	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, id: randomID(16), outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, id: randomID(16), wants: map[string]bool{}}
 	go p.writeLoop()
 	db.peersMu.Lock()
 	if dialled {

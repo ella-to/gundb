@@ -84,7 +84,7 @@ func BenchmarkHandlePut(b *testing.B) {
 	conn := &discardConn{*newFakeConn(false)}
 	ctx, cancel := context.WithCancel(db.ctx)
 	defer cancel()
-	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 	go p.writeLoop()
 	b.ReportAllocs()
 	i := 0
@@ -113,7 +113,7 @@ func BenchmarkHandlePutParallel(b *testing.B) {
 		conn := &discardConn{*newFakeConn(false)}
 		ctx, cancel := context.WithCancel(db.ctx)
 		defer cancel()
-		p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+		p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 		go p.writeLoop()
 		base := strings.ReplaceAll(putFrame, "users/alice", "users/u"+g)
 		i := 0
@@ -354,7 +354,7 @@ func BenchmarkGetNode(b *testing.B) {
 	conn := &discardConn{*newFakeConn(false)}
 	ctx, cancel := context.WithCancel(db.ctx)
 	defer cancel()
-	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 	go p.writeLoop()
 	b.ReportAllocs()
 	i := 0
@@ -385,7 +385,7 @@ func BenchmarkGetFieldLargeNode(b *testing.B) {
 			conn := &discardConn{*newFakeConn(false)}
 			ctx, cancel := context.WithCancel(db.ctx)
 			defer cancel()
-			p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+			p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 			go p.writeLoop()
 			b.ReportAllocs()
 			i := 0
@@ -419,7 +419,7 @@ func BenchmarkFanout(b *testing.B) {
 			newPeer := func() *peer {
 				ctx, cancel := context.WithCancel(db.ctx)
 				b.Cleanup(cancel)
-				p := &peer{db: db, conn: &discardConn{*newFakeConn(false)}, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+				p := &peer{db: db, conn: &discardConn{*newFakeConn(false)}, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 				go p.writeLoop()
 				return p
 			}

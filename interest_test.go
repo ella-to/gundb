@@ -13,7 +13,7 @@ func offersTo(t *testing.T, db *DB, pid string) map[string]bool {
 	conn := newFakeConn(false)
 	ctx, cancel := context.WithCancel(db.ctx)
 	defer cancel()
-	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 	p.setPID(pid)
 	db.resubscribe(p)
 	go p.writeLoop()

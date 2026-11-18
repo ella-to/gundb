@@ -667,7 +667,7 @@ func TestGetOneField(t *testing.T) {
 	conn := newFakeConn(false)
 	ctx, cancel := context.WithCancel(db.ctx)
 	defer cancel()
-	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, outWake: make(chan struct{}, 1), wants: map[string]bool{}}
+	p := &peer{db: db, conn: conn, ctx: ctx, cancel: cancel, wants: map[string]bool{}}
 	go p.writeLoop()
 	ask := func(id, get string) message {
 		t.Helper()
