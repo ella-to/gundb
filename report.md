@@ -500,6 +500,26 @@ Two fixes came out of the testing:
 - **Reading the stored fields before a merge (`getFieldsOf`) is 9% of write CPU.** It builds a node with two maps for each put; H2 removes it.
 - **Throughput rose without the relay using more of its cores.** It went from 4 to 6.7 of its 8 cores, so the load generator is still close to being the limit.
 
-### Not part of this round
+### Replacing coder/websocket with lxzan/gws
 
-`GOOS=js` builds of the core fail on `main` as well: `transport/ws` sets `websocket.DialOptions.CompressionMode`, which the library does not define for `js/wasm`.
+`transport/ws` is now built on [gws](https://github.com/lxzan/gws). gws reads a whole message into a pooled buffer, writes each frame straight to the socket, keeps no write buffer per connection and registers no context callback per read or write. `AcceptWith` hijacks the connection itself and hands gws the read buffer net/http already holds, pointed at the socket.
+
+In a browser (`GOOS=js`) the dialer uses coder/websocket over the browser's own WebSocket, since gws needs real sockets. This also fixes the `js/wasm` build of the core, which failed before on `websocket.DialOptions.CompressionMode`.
+
+The API changed: `ws.Dialer` takes `Header` and `TLSConfig` instead of coder's `DialOptions`, `Dialer.DialHTTP` also returns the upgrade response, `AcceptOptions.Authorize` can refuse an upgrade, and `NewConn` is gone.
+
+Compatibility: all interop tests pass with GUN.js in both directions, including the compressing relay and the relay with authentication, as does every test under `-race`.
+
+| | coder/websocket | gws | Change |
+|---|--:|--:|--:|
+| `BenchmarkSendRecv`, plain | 10.9 µs, 17 allocs | 10.2 µs, 2 allocs | −6% |
+| `BenchmarkSendRecv`, compressed | 26.4 µs, 43 allocs | 21.7 µs, 2 allocs | −18% |
+| Relay CPU per write (load test, 10,000 users) | 17.3 µs | 13.7 µs | −21% |
+| Relay CPU per read | 18.4 µs | 14.4 µs | −22% |
+| Relay CPU per fan-out delivery | 10.1 µs | 8.9 µs | −12% |
+| Memory per idle connection (Go memory) | 26.1 KiB | 23.6 KiB | −10% |
+| Live heap per idle connection | 15.3 KiB | 13.4 KiB | −12% |
+
+The load test's simulated users dial with `ws.Dialer`, so the generator moved to gws too. Throughput rose to about 470,000 writes and 440,000 reads per second, which is partly the generator getting cheaper. Relay CPU per operation is measured on the relay alone.
+
+Against the code before round 2, the relay now uses 40% less CPU per write (22.8 → 13.7 µs) and 37% less per read (22.7 → 14.4 µs), and 32% less memory per idle connection (34.5 → 23.6 KiB).
