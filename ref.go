@@ -93,14 +93,34 @@ func (r *Ref) addTo(ctx context.Context, g graph, v any, state float64) error {
 	if err != nil {
 		return err
 	}
-	for i := len(r.path) - 1; i > 0; i-- {
-		t = map[string]any{r.path[i]: t}
+	if len(r.path) == 1 {
+		obj, ok := t.(map[string]any)
+		if _, isLink := linkOf(obj); !ok || isLink {
+			return errRootPut(r.path[0])
+		}
+		return r.reader(ctx, true).build(g, r.path[0], obj, state)
 	}
-	obj, ok := t.(map[string]any)
-	if _, isLink := linkOf(obj); !ok || isLink {
-		return errRootPut(r.path[0])
+	rd := r.reader(ctx, true)
+	soul := r.path[0]
+	for _, key := range r.path[1 : len(r.path)-1] {
+		if key == "_" {
+			return nil
+		}
+		sk := rd.seal(soul, key)
+		old, err := rd.field(soul, sk)
+		if err != nil {
+			return err
+		}
+		var child string
+		if l, ok := old.(Link); ok {
+			child = l.Soul
+		} else {
+			child = soul + "/" + sk
+		}
+		g.node(soul).Set(sk, Link{Soul: child}, state)
+		soul = child
 	}
-	return r.reader(ctx, true).build(g, r.path[0], obj, state)
+	return rd.buildField(g, soul, r.path[len(r.path)-1], t, state)
 }
 
 // write signs g if r belongs to a user, and writes it.
@@ -176,15 +196,24 @@ func (r *Ref) Once[T any](ctx context.Context) (T, error) {
 	if _, deleted := v.(Null); v == nil || deleted {
 		return zero, ErrNotFound
 	}
-	b, ok, err := rd.treeJSON(nil, v, map[string]bool{})
+	bp := encodeBufs.Get().(*[]byte)
+	var visited [8]string
+	b, ok, err := rd.treeJSON((*bp)[:0], v, visited[:0])
+	if cap(b) <= maxPooledEncode {
+		*bp = b
+	}
 	if err != nil {
+		encodeBufs.Put(bp)
 		return zero, err
 	}
 	if !ok {
+		encodeBufs.Put(bp)
 		return zero, ErrNotFound
 	}
 	var t T
-	if err := json.Unmarshal(b, &t); err != nil {
+	err = json.Unmarshal(b, &t)
+	encodeBufs.Put(bp)
+	if err != nil {
 		return zero, fmt.Errorf("gundb: decode into %T: %w", t, err)
 	}
 	return t, nil
@@ -274,7 +303,8 @@ func (r *Ref) On[T any](fn func(T)) (off func()) {
 		if err != nil || v == nil {
 			return nil
 		}
-		b, ok, err := rd.treeJSON(nil, v, map[string]bool{})
+		var visited [8]string
+		b, ok, err := rd.treeJSON(nil, v, visited[:0])
 		if err != nil || !ok || (string(b) == "null" && last == nil) || bytes.Equal(b, last) {
 			return nil
 		}

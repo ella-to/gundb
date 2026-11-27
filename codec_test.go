@@ -101,7 +101,7 @@ func TestTreeJSONMatchesReference(t *testing.T) {
 		for _, start := range append([]Value{Link{Soul: "missing"}, Null{}, String("x")}, Link{Soul: souls[0]}) {
 			rd := &reader{db: db, ctx: t.Context()}
 			want, wok, werr := refTree(rd, start, map[string]bool{})
-			b, ok, err := rd.treeJSON(nil, start, map[string]bool{})
+			b, ok, err := rd.treeJSON(nil, start, nil)
 			if ok != wok || (err == nil) != (werr == nil) {
 				t.Fatalf("round %d from %v: ok %v/%v err %v/%v", round, start, ok, wok, err, werr)
 			}

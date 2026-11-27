@@ -120,7 +120,9 @@ func (w *mapWatch) update(rd *reader) []mapChange {
 		var b []byte
 		var ok bool
 		var err error
-		w.setItem(k, it, readSouls(rd, func() { b, ok, err = rd.treeJSON(nil, it.val, map[string]bool{w.list: true}) }))
+		var visited [8]string
+		visited[0] = w.list
+		w.setItem(k, it, readSouls(rd, func() { b, ok, err = rd.treeJSON(nil, it.val, visited[:1]) }))
 		if err != nil || !ok {
 			continue // linked item not here yet; we are watching for it
 		}

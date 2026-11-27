@@ -131,14 +131,14 @@ func (r *reader) at(path []string) (Value, error) {
 // fields left out. A link that closes a cycle, or whose node isn't here,
 // is written as {"#": soul}. ok is false if v itself links to a node that
 // doesn't exist.
-func (r *reader) treeJSON(b []byte, v Value, path map[string]bool) ([]byte, bool, error) {
+func (r *reader) treeJSON(b []byte, v Value, path []string) ([]byte, bool, error) {
 	if l, ok := v.(Link); ok {
 		return r.objectJSON(b, l.Soul, path)
 	}
 	return appendPlain(b, v), true, nil
 }
 
-func (r *reader) objectJSON(b []byte, soul string, path map[string]bool) ([]byte, bool, error) {
+func (r *reader) objectJSON(b []byte, soul string, path []string) ([]byte, bool, error) {
 	cache := r.tree
 	if r.net {
 		cache = nil // a cache only knows what is stored here
@@ -148,6 +148,9 @@ func (r *reader) objectJSON(b []byte, soul string, path map[string]bool) ([]byte
 			cache.seen(r, soul)
 			return append(b, f.json...), true, nil
 		}
+	}
+	if ms, ok := r.db.store.(*memoryStore); ok && r.codec == nil && !strings.HasPrefix(soul, "~") {
+		return r.objectJSONMem(b, ms, soul, path, cache)
 	}
 	n, err := r.node(soul)
 	if err != nil || n == nil {
@@ -159,14 +162,13 @@ func (r *reader) objectJSON(b []byte, soul string, path map[string]bool) ([]byte
 		var wg sync.WaitGroup
 		for _, v := range n.Fields {
 			// A child already fetched needs no goroutine to wait for it.
-			if l, ok := v.(Link); ok && !path[l.Soul] && !r.db.synced(l.Soul) {
+			if l, ok := v.(Link); ok && !slices.Contains(path, l.Soul) && !r.db.synced(l.Soul) {
 				wg.Go(func() { r.db.sync(r.ctx, l.Soul) })
 			}
 		}
 		wg.Wait()
 	}
-	path[soul] = true
-	defer delete(path, soul)
+	nextPath := append(path, soul)
 	b = append(b, '{')
 	first := true
 	for _, f := range r.sortedFields(n) {
@@ -183,9 +185,9 @@ func (r *reader) objectJSON(b []byte, soul string, path map[string]bool) ([]byte
 			if cache != nil {
 				children = append(children, l.Soul)
 			}
-			if !path[l.Soul] && len(path) < maxDepth {
+			if !slices.Contains(nextPath, l.Soul) && len(nextPath) < maxDepth {
 				var found bool
-				if b, found, err = r.objectJSON(b, l.Soul, path); err != nil {
+				if b, found, err = r.objectJSON(b, l.Soul, nextPath); err != nil {
 					return nil, false, err
 				}
 				if found {
@@ -197,6 +199,78 @@ func (r *reader) objectJSON(b []byte, soul string, path map[string]bool) ([]byte
 			}
 		}
 		b = appendPlain(b, v)
+	}
+	b = append(b, '}')
+	if cache != nil && r.cuts == cuts {
+		cache.put(soul, b[start:], children)
+	}
+	return b, true, nil
+}
+
+// objectJSONMem is objectJSON reading straight from memoryStore's flat
+// fields slice without materializing intermediate *Node maps or boxing Values.
+func (r *reader) objectJSONMem(b []byte, ms *memoryStore, soul string, path []string, cache *treeCache) ([]byte, bool, error) {
+	if r.seen != nil {
+		r.seen[soul] = true
+	}
+	if r.net {
+		r.db.sync(r.ctx, soul)
+	}
+	var fieldStack [16]memField
+	fields, exists := ms.copyFieldsInto(fieldStack[:0], soul)
+	if !exists {
+		return b, false, nil
+	}
+	start, cuts := len(b), r.cuts
+	var children []string
+	if r.net { // fetch all children in parallel before walking them
+		var wg sync.WaitGroup
+		for i := range fields {
+			if fields[i].val.kind == valLink {
+				target := fields[i].val.str
+				if !slices.Contains(path, target) && !r.db.synced(target) {
+					wg.Go(func() { r.db.sync(r.ctx, target) })
+				}
+			}
+		}
+		wg.Wait()
+	}
+	if !r.net && len(fields) > 1 {
+		// Subscriptions compare rendered JSON bytes, so keep canonical key order.
+		slices.SortFunc(fields, func(a, b memField) int { return strings.Compare(a.key, b.key) })
+	}
+	nextPath := append(path, soul)
+	b = append(b, '{')
+	first := true
+	for i := range fields {
+		f := &fields[i]
+		if f.val.kind == valNull {
+			continue
+		}
+		if !first {
+			b = append(b, ',')
+		}
+		first = false
+		b = append(js.AppendQuote(b, f.key), ':')
+		if f.val.kind == valLink {
+			target := f.val.str
+			if cache != nil {
+				children = append(children, target)
+			}
+			if !slices.Contains(nextPath, target) && len(nextPath) < maxDepth {
+				var found bool
+				var err error
+				if b, found, err = r.objectJSON(b, target, nextPath); err != nil {
+					return nil, false, err
+				}
+				if found {
+					continue
+				}
+			} else {
+				r.cuts++
+			}
+		}
+		b = appendPlainVal(b, f.val)
 	}
 	b = append(b, '}')
 	if cache != nil && r.cuts == cuts {
@@ -293,6 +367,23 @@ func (c *treeCache) seen(r *reader, soul string) {
 			c.seen(r, child)
 		}
 	}
+}
+
+// appendPlainVal appends the JSON of one unboxed val; a link as {"#": soul}.
+func appendPlainVal(b []byte, v val) []byte {
+	switch v.kind {
+	case valTrue:
+		return append(b, "true"...)
+	case valFalse:
+		return append(b, "false"...)
+	case valNumber:
+		return js.AppendNumber(b, v.num)
+	case valString:
+		return js.AppendQuote(b, v.str)
+	case valLink:
+		return append(js.AppendQuote(append(b, `{"#":`...), v.str), '}')
+	}
+	return append(b, "null"...)
 }
 
 // appendPlain appends the JSON of one value; a link as {"#": soul}.
@@ -439,6 +530,44 @@ func reachesRef(t reflect.Type, seen map[reflect.Type]bool) bool {
 // encoded reports whether encoding/json writes the struct field f.
 func encoded(f reflect.StructField) bool {
 	return (f.IsExported() || f.Anonymous) && f.Tag.Get("json") != "-"
+}
+
+// buildField adds a single field key=v to node soul in g without wrapping
+// it in a temporary single-entry map.
+func (r *reader) buildField(g graph, soul, key string, v any, state float64) error {
+	if key == "_" {
+		return nil
+	}
+	n := g.node(soul)
+	m, isObj := v.(map[string]any)
+	sk := r.seal(soul, key)
+	if !isObj {
+		val, err := leaf(v)
+		if err != nil {
+			return fmt.Errorf("gundb: %s.%s: %w", soul, key, err)
+		}
+		n.Set(sk, val, state)
+		return nil
+	}
+	if s, ok := linkOf(m); ok {
+		n.Set(sk, Link{Soul: s}, state)
+		return nil
+	}
+	child := metaSoul(m)
+	if child == "" {
+		old, err := r.field(soul, sk)
+		if err != nil {
+			return err
+		}
+		if l, ok := old.(Link); ok {
+			child = l.Soul
+		}
+	}
+	if child == "" {
+		child = soul + "/" + sk
+	}
+	n.Set(sk, Link{Soul: child}, state)
+	return r.build(g, child, m, state)
 }
 
 // build adds obj to g as node soul. Nested objects become their own nodes,
