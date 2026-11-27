@@ -16,18 +16,24 @@ const idChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXZabcdefghijklmnopqrstuvwxyz"
 // costs one call to the generator, not nine.
 func randomID(n int) string {
 	var stack [32]byte
-	b := stack[:0]
+	b := stack[:n]
 	if n > len(stack) {
-		b = make([]byte, 0, n)
+		b = make([]byte, n)
 	}
-	for len(b) < n {
+	fillRandomID(b)
+	return string(b)
+}
+
+// fillRandomID writes len(dst) random characters from idChars into dst.
+func fillRandomID(dst []byte) {
+	for i := 0; i < len(dst); {
 		r := rand.Uint64()
-		for range min(10, n-len(b)) {
-			b = append(b, idChars[r%uint64(len(idChars))])
+		end := min(i+10, len(dst))
+		for ; i < end; i++ {
+			dst[i] = idChars[r%uint64(len(idChars))]
 			r /= uint64(len(idChars))
 		}
 	}
-	return string(b)
 }
 
 // seqMax is how many souls one millisecond can name in order: a

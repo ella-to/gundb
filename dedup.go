@@ -30,9 +30,10 @@ import (
 // read loops of many peers don't all wait for one lock. Rotation is still
 // one step for the whole table.
 type dup struct {
-	ttl  time.Duration
-	now  func() time.Time
-	seed maphash.Seed
+	ttl   time.Duration
+	ttlMs uint32
+	now   func() time.Time // nil uses monotonic time.Since(base); overridden by tests
+	seed  maphash.Seed
 
 	baseOnce sync.Once
 	base     time.Time     // entry times count from here
@@ -48,7 +49,7 @@ const dupShards = 64
 type dupShard struct {
 	mu        sync.Mutex
 	cur, prev map[uint64]dupEntry
-	_         [40]byte // one cache line each, so cores don't fight over them
+	_         [104]byte // one cache line each (128 bytes on Apple's cores)
 }
 
 type dupEntry struct {
@@ -60,7 +61,12 @@ func newDup(ttl time.Duration) *dup {
 	if ttl <= 0 {
 		ttl = 9 * time.Second // gun default: opt.age = 9s
 	}
-	d := &dup{ttl: ttl, now: time.Now, seed: maphash.MakeSeed()}
+	d := &dup{
+		ttl:   ttl,
+		ttlMs: uint32(ttl.Milliseconds()),
+		base:  time.Now(),
+		seed:  maphash.MakeSeed(),
+	}
 	for i := range d.shards {
 		d.shards[i].cur, d.shards[i].prev = map[uint64]dupEntry{}, map[uint64]dupEntry{}
 	}
@@ -70,20 +76,20 @@ func newDup(ttl time.Duration) *dup {
 // clock returns the current time as an entry time. It wraps after 49
 // days, which ages compare across: entries live for seconds.
 func (d *dup) clock() uint32 {
+	if d.now == nil {
+		return uint32(time.Since(d.base).Milliseconds())
+	}
 	now := d.now()
 	d.baseOnce.Do(func() { d.base = now })
 	return uint32(now.Sub(d.base).Milliseconds())
 }
-
-// ttlMs is the ttl in entry time.
-func (d *dup) ttlMs() uint32 { return uint32(d.ttl.Milliseconds()) }
 
 // rotate drops the older generation of every shard once ttl has passed
 // since the last rotation. Every entry in it was added before the last
 // rotation, at least ttl ago, so all of it has expired.
 func (d *dup) rotate(at uint32) {
 	last := d.rotated.Load()
-	if at-last < d.ttlMs() || !d.rotated.CompareAndSwap(last, at) {
+	if at-last < d.ttlMs || !d.rotated.CompareAndSwap(last, at) {
 		return
 	}
 	for i := range d.shards {
@@ -99,20 +105,32 @@ func (d *dup) shard(k uint64) *dupShard { return &d.shards[k%dupShards] }
 // track records id and reports whether it was already known. Tracking a
 // known id refreshes its age but keeps the original sender.
 func (d *dup) track(id string, via *peer) (seen bool) {
+	return d.trackHash(maphash.String(d.seed, id), via)
+}
+
+// trackBytes is track for an ID already in a byte slice, avoiding a string
+// allocation when tracking freshly generated message IDs.
+func (d *dup) trackBytes(id []byte, via *peer) (seen bool) {
+	return d.trackHash(maphash.Bytes(d.seed, id), via)
+}
+
+func (d *dup) trackHash(k uint64, via *peer) (seen bool) {
 	at := d.clock()
 	d.rotate(at)
-	k := maphash.String(d.seed, id)
 	s := d.shard(k)
 	h := via.dupHandle() // read before the lock: it is set once, before use
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e, ok := s.lookup(k, at, d.ttlMs()); ok {
+	if e, ok := s.lookup(k, at, d.ttlMs); ok {
 		e.at = at
 		s.cur[k] = e
-		delete(s.prev, k)
+		if len(s.prev) > 0 {
+			delete(s.prev, k)
+		}
+		s.mu.Unlock()
 		return true
 	}
 	s.cur[k] = dupEntry{at: at, via: h}
+	s.mu.Unlock()
 	return false
 }
 
@@ -122,7 +140,7 @@ func (d *dup) via(id string) *peer {
 	k := maphash.String(d.seed, id)
 	s := d.shard(k)
 	s.mu.Lock()
-	e, _ := s.lookup(k, at, d.ttlMs())
+	e, _ := s.lookup(k, at, d.ttlMs)
 	s.mu.Unlock()
 	return d.handles.peer(e.via)
 }
@@ -130,7 +148,7 @@ func (d *dup) via(id string) *peer {
 // lookup finds an unexpired entry. Callers hold s.mu.
 func (s *dupShard) lookup(k uint64, at, ttl uint32) (dupEntry, bool) {
 	e, ok := s.cur[k]
-	if !ok {
+	if !ok && len(s.prev) > 0 {
 		e, ok = s.prev[k]
 	}
 	if !ok || at-e.at > ttl {
@@ -147,12 +165,12 @@ func (d *dup) size() int {
 		s := &d.shards[i]
 		s.mu.Lock()
 		for _, e := range s.cur {
-			if at-e.at <= d.ttlMs() {
+			if at-e.at <= d.ttlMs {
 				n++
 			}
 		}
 		for k, e := range s.prev {
-			if _, dup := s.cur[k]; !dup && at-e.at <= d.ttlMs() {
+			if _, dup := s.cur[k]; !dup && at-e.at <= d.ttlMs {
 				n++
 			}
 		}
