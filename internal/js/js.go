@@ -34,8 +34,17 @@ func Number(f float64) string {
 
 // AppendNumber appends Number(f) to dst.
 func AppendNumber(dst []byte, f float64) []byte {
-	if abs := math.Abs(f); f == 0 || abs < 1e-6 || abs >= 1e21 {
-		return append(dst, Number(f)...) // zero, or exponent form: rare
+	if f == 0 {
+		return append(dst, '0')
+	}
+	abs := math.Abs(f)
+	if abs >= 1 && abs < (1<<53) {
+		if i := int64(f); float64(i) == f {
+			return strconv.AppendInt(dst, i, 10)
+		}
+	}
+	if abs < 1e-6 || abs >= 1e21 {
+		return append(dst, Number(f)...) // exponent form: rare
 	}
 	return strconv.AppendFloat(dst, f, 'f', -1, 64)
 }
