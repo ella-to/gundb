@@ -82,6 +82,7 @@ func TestReadFrameMatchesV1(t *testing.T) {
 		for i := range got {
 			raw := got[i].raw
 			got[i].raw = nil
+			got[i].materializePut()
 			if raw != nil {
 				var m message
 				if err := json.Unmarshal(raw, &m); err != nil || !reflect.DeepEqual(m, want[i]) {
@@ -111,6 +112,7 @@ func FuzzReadFrame(f *testing.F) {
 		if wantErr == nil && gotErr == nil {
 			for i := range got {
 				got[i].raw = nil
+				got[i].materializePut()
 			}
 			if !reflect.DeepEqual(got, want) && len(got)+len(want) > 0 {
 				t.Fatalf("%q:\n got %+v\nwant %+v", s, got, want)

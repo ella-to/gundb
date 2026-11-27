@@ -18,7 +18,7 @@ import (
 // The DB's own writes are counted against Options.Quota but never refused;
 // applyFrom refuses a peer's write that would break it.
 func (db *DB) apply(ctx context.Context, g graph, skip checked) (graph, error) {
-	changed, _, err := db.applyFrom(ctx, g, skip, false, nil)
+	changed, _, _, err := db.applyFrom(ctx, g, skip, false, nil)
 	return changed, err
 }
 
@@ -47,6 +47,77 @@ func (db *DB) flush(f *frameSync) {
 	f.after = f.after[:0]
 }
 
+// applyFromWire is applyFrom for a flat decoded wgraph, avoiding map and
+// Value boxing allocations on the default memory store fast path.
+func (db *DB) applyFromWire(ctx context.Context, g wgraph, skip checked, enforce bool, f *frameSync) (changed graph, changedSouls []string, stale bool, err error) {
+	sigs, err := checkUnsignedWire(g, skip)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	ms, isMem := db.store.(*memoryStore)
+	if !isMem || db.quota != nil || len(sigs) > 0 {
+		// Fall back to the general path for custom stores, quotas, or signed fields.
+		// checkUnsignedWire already verified unsigned rules; if len(sigs) == 0 we can skip SEA.
+		if len(sigs) == 0 && skip == nil {
+			skip = allChecked
+		}
+		return db.applyFrom(ctx, g.toGraph(), skip, enforce, f)
+	}
+	machine := db.state.Machine()
+	machineFloor1 := math.Floor(machine) + 1
+	needFields := db.fieldInterests.Load() > 0
+	var later graph
+	var wake float64
+	var soulStack [4]string
+	souls := soulStack[:0]
+	mergeOne := func(n *wnode) {
+		mu := db.mergeLock(n.key)
+		mu.Lock()
+		cn, dirty, def, dw := ms.mergeWire(n.key, n.fields, machineFloor1, needFields)
+		mu.Unlock()
+		if dirty {
+			souls = append(souls, n.key)
+			if needFields && cn != nil {
+				if changed == nil {
+					changed = graph{}
+				}
+				changed[n.key] = cn
+			}
+		}
+		if def != nil {
+			if later == nil {
+				later = graph{}
+			}
+			later[n.key] = def
+			wake = max(wake, dw)
+		}
+	}
+	if len(g) == 1 {
+		mergeOne(&g[0])
+	} else {
+		for _, idx := range childrenFirstWire(g) {
+			mergeOne(&g[idx])
+		}
+	}
+	if len(later) > 0 {
+		wait := time.Duration(min(wake-machine, math.MaxInt32)+1) * time.Millisecond
+		time.AfterFunc(wait, func() {
+			if db.ctx.Err() == nil {
+				db.apply(db.ctx, later, allChecked)
+			}
+		})
+	}
+	if len(souls) > 0 {
+		db.notifySouls(souls)
+		if needFields {
+			db.touchInterest(changed)
+		} else {
+			db.touchInterestSouls(souls)
+		}
+	}
+	return changed, souls, false, nil
+}
+
 // applyFrom is apply, with enforce saying whether the quota may refuse the
 // write: true for data from peers that connect to us. With a SyncStore the
 // write is durable when applyFrom returns, unless f is given: f.need then
@@ -58,10 +129,10 @@ func (db *DB) flush(f *frameSync) {
 // offering a node we already have costs no verification at all. stale
 // reports that g had such signed fields: they were neither verified nor
 // stored, so g must not be passed on as it is (pass on changed instead).
-func (db *DB) applyFrom(ctx context.Context, g graph, skip checked, enforce bool, f *frameSync) (changed graph, stale bool, err error) {
+func (db *DB) applyFrom(ctx context.Context, g graph, skip checked, enforce bool, f *frameSync) (changed graph, changedSouls []string, stale bool, err error) {
 	sigs, err := checkUnsigned(g, skip)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	// pending holds the signed fields not verified yet. Verify those that
 	// can win now, outside the merge locks, in parallel. One that wins only
@@ -75,9 +146,9 @@ func (db *DB) applyFrom(ctx context.Context, g graph, skip checked, enforce bool
 			}
 			pending[f.soul][f.field] = f.kind
 		}
-		wins := db.mayWin(ctx, g, sigs, db.state.Next())
+		wins := db.mayWin(ctx, g, sigs, db.state.Machine())
 		if err := verifyAll(wins); err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		for _, f := range wins {
 			delete(pending[f.soul], f.field)
@@ -90,10 +161,71 @@ func (db *DB) applyFrom(ctx context.Context, g graph, skip checked, enforce bool
 		stale = len(pending) > 0
 	}
 
+	machine := db.state.Machine()
+
+	// Fast path for the default memory store when no quota or late-verified
+	// signatures are involved: merge directly in place under the shard lock
+	// without allocating getFieldsOf copies or a changed graph map.
+	if ms, ok := db.store.(*memoryStore); ok && db.quota == nil && len(pending) == 0 {
+		machineFloor1 := math.Floor(machine) + 1
+		needFields := db.fieldInterests.Load() > 0
+		var later graph
+		var wake float64
+		var soulStack [4]string
+		souls := soulStack[:0]
+		mergeOne := func(soul string, in *Node) {
+			mu := db.mergeLock(soul)
+			mu.Lock()
+			cn, dirty, def, dw := ms.mergeDirect(soul, in, machineFloor1, needFields)
+			mu.Unlock()
+			if dirty {
+				souls = append(souls, soul)
+				if needFields && cn != nil {
+					if changed == nil {
+						changed = graph{}
+					}
+					changed[soul] = cn
+				}
+			}
+			if def != nil {
+				if later == nil {
+					later = graph{}
+				}
+				later[soul] = def
+				wake = max(wake, dw)
+			}
+		}
+		if len(g) == 1 {
+			for soul, in := range g {
+				mergeOne(soul, in)
+			}
+		} else {
+			for _, soul := range childrenFirst(g) {
+				mergeOne(soul, g[soul])
+			}
+		}
+		if len(later) > 0 {
+			wait := time.Duration(min(wake-machine, math.MaxInt32)+1) * time.Millisecond
+			time.AfterFunc(wait, func() {
+				if db.ctx.Err() == nil {
+					db.apply(db.ctx, later, allChecked)
+				}
+			})
+		}
+		if len(souls) > 0 {
+			db.notifySouls(souls)
+			if needFields {
+				db.touchInterest(changed)
+			} else {
+				db.touchInterestSouls(souls)
+			}
+		}
+		return changed, souls, false, nil
+	}
+
 	changed = graph{}
 	var later graph // writes from the future, held: made when there is one
 	var wake float64
-	machine := db.state.Next()
 	var deltas []ownerDelta // with a quota: how this write changes each owner
 	// merge applies in to the node with HAM, in memory: the caller writes
 	// cur (or the changed fields) to the store.
@@ -180,7 +312,7 @@ func (db *DB) applyFrom(ctx context.Context, g graph, skip checked, enforce bool
 			cur, dirty, err := merge(soul, g[soul])
 			if err != nil {
 				unlock()
-				return nil, false, err
+				return nil, nil, false, err
 			}
 			if dirty {
 				curs[soul] = cur
@@ -189,7 +321,7 @@ func (db *DB) applyFrom(ctx context.Context, g graph, skip checked, enforce bool
 		if db.quota != nil && len(deltas) > 0 {
 			if err := db.quota.reserve(deltas, enforce); err != nil {
 				unlock()
-				return nil, false, err
+				return nil, nil, false, err
 			}
 		}
 		var err error
@@ -218,7 +350,20 @@ func (db *DB) applyFrom(ctx context.Context, g graph, skip checked, enforce bool
 			if db.quota != nil {
 				db.quota.release(deltas)
 			}
-			return nil, false, err
+			return nil, nil, false, err
+		}
+	} else if len(g) == 1 {
+		for soul, in := range g {
+			mu := db.mergeLock(soul)
+			mu.Lock()
+			cur, dirty, err := merge(soul, in)
+			if err == nil && dirty {
+				err = store(soul, cur)
+			}
+			mu.Unlock()
+			if err != nil {
+				return nil, nil, false, err
+			}
 		}
 	} else {
 		for _, soul := range childrenFirst(g) {
@@ -230,7 +375,7 @@ func (db *DB) applyFrom(ctx context.Context, g graph, skip checked, enforce bool
 			}
 			mu.Unlock()
 			if err != nil {
-				return nil, false, err
+				return nil, nil, false, err
 			}
 		}
 	}
@@ -239,7 +384,7 @@ func (db *DB) applyFrom(ctx context.Context, g graph, skip checked, enforce bool
 		if f != nil {
 			f.need = true
 		} else if err := ss.Sync(ctx); err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 	}
 
@@ -253,7 +398,13 @@ func (db *DB) applyFrom(ctx context.Context, g graph, skip checked, enforce bool
 	}
 	db.notify(changed)
 	db.touchInterest(changed)
-	return changed, stale, nil
+	if len(changed) > 0 {
+		changedSouls = make([]string, 0, len(changed))
+		for soul := range changed {
+			changedSouls = append(changedSouls, soul)
+		}
+	}
+	return changed, changedSouls, stale, nil
 }
 
 // mayWin returns the signed fields in sigs that can win HAM against what
@@ -338,7 +489,7 @@ func isFieldStore(s Store) bool {
 }
 
 // mergeLock returns the lock that serialises merges into soul.
-func (db *DB) mergeLock(soul string) *sync.Mutex { return &db.mergeMu[db.mergeIndex(soul)] }
+func (db *DB) mergeLock(soul string) *sync.Mutex { return &db.mergeMu[db.mergeIndex(soul)].mu }
 
 func (db *DB) mergeIndex(soul string) uint64 {
 	return maphash.String(db.mergeSeed, soul) % uint64(len(db.mergeMu))
@@ -354,11 +505,11 @@ func (db *DB) lockMerges(g graph) (unlock func()) {
 	slices.Sort(idx)
 	idx = slices.Compact(idx) // two souls can share a lock
 	for _, i := range idx {
-		db.mergeMu[i].Lock()
+		db.mergeMu[i].mu.Lock()
 	}
 	return func() {
 		for _, i := range slices.Backward(idx) {
-			db.mergeMu[i].Unlock()
+			db.mergeMu[i].mu.Unlock()
 		}
 	}
 }
@@ -472,7 +623,7 @@ func (db *DB) answer(p *peer, m *message) *request {
 	if last {
 		delete(r.wait, p)
 	}
-	r.found = r.found || len(m.Put) > 0
+	r.found = r.found || m.putLen() > 0
 	done := r.put || (r.found && last) || len(r.wait) == 0
 	if done {
 		close(r.done)
@@ -574,13 +725,36 @@ func (db *DB) sweepInterest() {
 				}
 			}
 		}
+		db.interests.Store(int64(len(db.interest)))
+		db.fieldInterests.Store(int64(len(db.fieldInterest)))
 		db.interestMu.Unlock()
+	}
+}
+
+// touchInterestSouls records that whole-node interests on souls were written.
+func (db *DB) touchInterestSouls(souls []string) {
+	if len(souls) == 0 || db.interests.Load() == 0 {
+		return
+	}
+	var now time.Time
+	db.interestMu.Lock()
+	defer db.interestMu.Unlock()
+	if len(db.interest) == 0 {
+		return
+	}
+	for _, soul := range souls {
+		if in := db.interest[interestKey{soul: soul}]; in != nil {
+			if now.IsZero() {
+				now = time.Now()
+			}
+			in.changed = now
+		}
 	}
 }
 
 // touchInterest records that changed was written, for resubscribe.
 func (db *DB) touchInterest(changed graph) {
-	if len(changed) == 0 {
+	if len(changed) == 0 || db.interests.Load() == 0 {
 		return
 	}
 	var now time.Time
@@ -652,8 +826,10 @@ func (db *DB) syncKey(ctx context.Context, k interestKey) {
 	if !ok {
 		in = &interest{done: make(chan struct{})}
 		db.interest[k] = in
+		db.interests.Store(int64(len(db.interest)))
 		if k.key != "" {
 			db.fieldInterest[k.soul]++
+			db.fieldInterests.Store(int64(len(db.fieldInterest)))
 		}
 		go func() {
 			defer close(in.done)
@@ -1010,6 +1186,19 @@ func (db *DB) notify(changed graph) {
 	db.watchMu.Lock()
 	defer db.watchMu.Unlock()
 	for soul := range changed {
+		for w := range db.watchers[soul] {
+			w.mark(soul)
+		}
+	}
+}
+
+func (db *DB) notifySouls(souls []string) {
+	if len(souls) == 0 || db.watched.Load() == 0 {
+		return
+	}
+	db.watchMu.Lock()
+	defer db.watchMu.Unlock()
+	for _, soul := range souls {
 		for w := range db.watchers[soul] {
 			w.mark(soul)
 		}

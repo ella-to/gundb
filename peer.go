@@ -29,6 +29,7 @@ type peer struct {
 	fullSince time.Time     // when out last filled up, zero while it has room
 	outRoom   chan struct{} // closed when a full queue gets room again
 	writing   bool          // a write loop is running
+	writeFn   func()        // cached p.writeLoop method value, avoiding per-spawn closure alloc
 	firstAt   time.Time     // when the oldest queued message was queued, with FlushDelay
 	// inFrame is set while the read loop handles a frame: what is queued
 	// meanwhile starts no write loop, the read loop sends it after
@@ -253,6 +254,8 @@ func (p *peer) ping() {
 // cancellable context locks its parent and edits its children twice per
 // message. Closing the connection (p.close) is what interrupts them.
 func (p *peer) readLoop() {
+	var msgs []message
+	var f frameSync // the puts of a frame share one sync
 	for {
 		frame, err := p.conn.Recv(context.Background())
 		if err != nil {
@@ -261,11 +264,10 @@ func (p *peer) readLoop() {
 			}
 			return
 		}
-		msgs, err := readFrame(frame)
+		msgs, err = readFrameInto(msgs[:0], frame)
 		if err != nil {
 			p.db.log.Debug("gundb: bad frame", "peer", p.conn.RemoteAddr(), "err", err)
 		}
-		var f frameSync // the puts of a frame share one sync
 		p.inFrame.Store(true)
 		for i := range msgs {
 			p.db.handleIn(p, &msgs[i], &f)
@@ -273,6 +275,10 @@ func (p *peer) readLoop() {
 		p.db.flush(&f)
 		p.inFrame.Store(false)
 		p.flushOwn()
+		clear(msgs)
+		if cap(msgs) > 128 {
+			msgs = nil
+		}
 	}
 }
 
@@ -510,7 +516,10 @@ func (p *peer) queueLocked(raw []byte) {
 func (p *peer) kickLocked() {
 	if !p.writing && p.ctx.Err() == nil {
 		p.writing = true
-		go p.writeLoop()
+		if p.writeFn == nil {
+			p.writeFn = p.writeLoop
+		}
+		go p.writeFn()
 	}
 }
 
@@ -596,12 +605,87 @@ func (p *peer) getPID() string {
 	return p.pid
 }
 
+// subSetMapThreshold is the subscriber count past which a subSet adds a
+// peer->index map for O(1) removal. Most souls have few subscribers, so
+// keeping them in a flat slice avoids a map per soul and makes fan-out
+// a contiguous slice copy.
+const subSetMapThreshold = 16
+
+type subSet struct {
+	peers []*peer
+	pos   map[*peer]int // nil while len(peers) <= subSetMapThreshold
+}
+
+func (s *subSet) add(p *peer) {
+	if s.pos != nil {
+		if _, ok := s.pos[p]; ok {
+			return
+		}
+		s.pos[p] = len(s.peers)
+		s.peers = append(s.peers, p)
+		return
+	}
+	if slices.Contains(s.peers, p) {
+		return
+	}
+	s.peers = append(s.peers, p)
+	if len(s.peers) > subSetMapThreshold {
+		s.pos = make(map[*peer]int, len(s.peers))
+		for i, q := range s.peers {
+			s.pos[q] = i
+		}
+	}
+}
+
+func (s *subSet) remove(p *peer) {
+	idx := -1
+	if s.pos != nil {
+		var ok bool
+		if idx, ok = s.pos[p]; !ok {
+			return
+		}
+		delete(s.pos, p)
+	} else {
+		idx = slices.Index(s.peers, p)
+		if idx < 0 {
+			return
+		}
+	}
+	last := len(s.peers) - 1
+	if idx != last {
+		moved := s.peers[last]
+		s.peers[idx] = moved
+		if s.pos != nil {
+			s.pos[moved] = idx
+		}
+	}
+	s.peers[last] = nil
+	s.peers = s.peers[:last]
+}
+
+func (s *subSet) len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.peers)
+}
+
+func (s *subSet) has(p *peer) bool {
+	if s.pos != nil {
+		_, ok := s.pos[p]
+		return ok
+	}
+	return slices.Contains(s.peers, p)
+}
+
 // want records that the remote asked for soul, so it gets later changes.
 // It is called from p's own read loop, so it never races with unsubscribe.
 func (p *peer) want(soul string) {
 	p.mu.Lock()
 	known := p.wants[soul]
-	p.wants[soul] = true
+	if !known {
+		p.wants[soul] = true
+	}
 	p.mu.Unlock()
 	if known {
 		return
@@ -610,12 +694,14 @@ func (p *peer) want(soul string) {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	if sh.subs == nil {
-		sh.subs = map[string]map[*peer]struct{}{}
+		sh.subs = map[string]*subSet{}
 	}
-	if sh.subs[soul] == nil {
-		sh.subs[soul] = map[*peer]struct{}{}
+	s := sh.subs[soul]
+	if s == nil {
+		s = &subSet{}
+		sh.subs[soul] = s
 	}
-	sh.subs[soul][p] = struct{}{}
+	s.add(p)
 }
 
 // unsubscribe forgets everything a disconnected peer asked for.
@@ -626,21 +712,37 @@ func (db *DB) unsubscribe(p *peer) {
 	for _, soul := range souls {
 		sh := db.subShard(soul)
 		sh.mu.Lock()
-		delete(sh.subs[soul], p)
-		if len(sh.subs[soul]) == 0 {
-			delete(sh.subs, soul)
+		if s := sh.subs[soul]; s != nil {
+			s.remove(p)
+			if len(s.peers) == 0 {
+				delete(sh.subs, soul)
+			}
 		}
 		sh.mu.Unlock()
 	}
 }
+
+// peerSlicePool reuses recipient slices on the hot fan-out path.
+var peerSlicePool = sync.Pool{New: func() any { s := make([]*peer, 0, 64); return &s }}
 
 // recipients returns the peers that get changes to the souls in g: those
 // that asked for one of them, plus our upstream peers we write to. The
 // cost depends on the number of subscribers, not on the number of
 // connected peers.
 func (db *DB) recipients(g graph) []*peer {
+	var stack [8]string
+	souls := stack[:0]
+	for soul := range g {
+		souls = append(souls, soul)
+	}
+	return db.recipientsSoulsInto(nil, souls)
+}
+
+// recipientsSoulsInto appends the peers interested in any soul in souls
+// (plus upstream write peers) to dst and returns the deduplicated slice.
+func (db *DB) recipientsSoulsInto(dst []*peer, souls []string) []*peer {
 	upstream := db.upstream(PeerWrite)
-	var out []*peer
+	out := dst
 	// Which upstream peers are subscribers already, found under the lock
 	// of the souls' shards, so they are not added twice.
 	var subscribed [8]bool
@@ -650,20 +752,18 @@ func (db *DB) recipients(g graph) []*peer {
 	} else {
 		upSeen = make([]bool, len(upstream))
 	}
-	souls := 0 // souls with subscribers
-	for soul := range g {
+	withSubs := 0 // souls with subscribers
+	for _, soul := range souls {
 		sh := db.subShard(soul)
 		sh.mu.Lock()
-		if s := sh.subs[soul]; len(s) > 0 {
-			souls++
-			if out == nil {
-				out = make([]*peer, 0, len(s)+len(upstream))
+		if s := sh.subs[soul]; s != nil && len(s.peers) > 0 {
+			withSubs++
+			if cap(out) < len(out)+len(s.peers)+len(upstream) {
+				out = slices.Grow(out, len(s.peers)+len(upstream))
 			}
-			for p := range s {
-				out = append(out, p)
-			}
+			out = append(out, s.peers...)
 			for i, p := range upstream {
-				upSeen[i] = upSeen[i] || has(s, p)
+				upSeen[i] = upSeen[i] || s.has(p)
 			}
 		}
 		sh.mu.Unlock()
@@ -673,14 +773,20 @@ func (db *DB) recipients(g graph) []*peer {
 			out = append(out, p)
 		}
 	}
-	if souls <= 1 { // the usual case: no set needed to drop duplicates
+	if withSubs <= 1 { // the usual case: no set needed to drop duplicates
 		return out
 	}
 	set := make(map[*peer]struct{}, len(out))
+	n := 0
 	for _, p := range out {
-		set[p] = struct{}{}
+		if _, dup := set[p]; !dup {
+			set[p] = struct{}{}
+			out[n] = p
+			n++
+		}
 	}
-	return slices.Collect(maps.Keys(set))
+	clear(out[n:])
+	return out[:n]
 }
 
 // links is what every write needs to know about the peers this DB dialled,
@@ -733,11 +839,6 @@ func (db *DB) upstream(way PeerMode) []*peer {
 	return out
 }
 
-func has(s map[*peer]struct{}, p *peer) bool {
-	_, ok := s[p]
-	return ok
-}
-
 // queueForAway keeps raw, a write we relay, for the configured peers we
 // write to that are disconnected, so they get it when they are back, as
 // they get our own writes. A backup that restarts misses nothing.
@@ -779,7 +880,10 @@ func (db *DB) sendOwn(m *message, raw []byte) {
 		}
 	}
 	db.peersMu.Unlock()
-	memo := &fanout{}
+	var memo *fanout
+	if db.canRead != nil {
+		memo = &fanout{}
+	}
 	for _, p := range peers {
 		db.sendTo(p, m, raw, memo, true)
 	}

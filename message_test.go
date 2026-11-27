@@ -35,6 +35,7 @@ func TestReadJSFrames(t *testing.T) {
 
 	msgs, _ := readFrame([]byte(jsFrames[5]))
 	m := msgs[0]
+	m.materializePut()
 	if m.ID != "J0XPPtCHI" || len(m.Put) != 2 || string(m.OK) != `{"@":9,"/":1}` {
 		t.Fatalf("put frame decoded wrong: %+v", m)
 	}

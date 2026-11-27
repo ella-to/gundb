@@ -40,10 +40,18 @@ func (m *message) appendJSON(b []byte, sorted bool) ([]byte, error) {
 	}
 	str("#", m.ID)
 	str("@", m.Ack)
-	if len(m.Put) > 0 {
+	if m.Put != nil {
+		if len(m.Put) > 0 {
+			b = appendKey(b, "put")
+			var err error
+			if b, err = m.Put.appendJSON(b, sorted); err != nil {
+				return nil, err
+			}
+		}
+	} else if len(m.wput) > 0 {
 		b = appendKey(b, "put")
 		var err error
-		if b, err = m.Put.appendJSON(b, sorted); err != nil {
+		if b, err = m.wput.appendJSON(b, sorted); err != nil {
 			return nil, err
 		}
 	}
@@ -138,6 +146,7 @@ func (n *Node) appendJSON(b []byte, sorted bool) ([]byte, error) {
 	// Unsorted, the states and the values are each written in map order.
 	// The two orders may differ, which means nothing to GUN, and no key
 	// list is built.
+	b = slices.Grow(b, 32+len(n.Soul)+len(n.Fields)*64)
 	b = append(b, `{"_":{"#":`...)
 	b = js.AppendQuote(b, n.Soul)
 	b = append(b, `,">":{`...)
@@ -167,6 +176,7 @@ func (n *Node) appendJSON(b []byte, sorted bool) ([]byte, error) {
 
 // appendKeysJSON appends the GUN wire form of n with only the fields keys.
 func (n *Node) appendKeysJSON(b []byte, keys []string) ([]byte, error) {
+	b = slices.Grow(b, 32+len(n.Soul)+len(keys)*64)
 	b = append(b, `{"_":{"#":`...)
 	b = js.AppendQuote(b, n.Soul)
 	b = append(b, `,">":{`...)
@@ -212,6 +222,28 @@ func appendValue(b []byte, v Value) ([]byte, error) {
 		return js.AppendQuote(b, string(x)), nil
 	case Link:
 		return append(js.AppendQuote(append(b, `{"#":`...), x.Soul), '}'), nil
+	}
+	return nil, errors.New("gundb: missing value")
+}
+
+// appendVal appends the JSON of one unboxed field value.
+func appendVal(b []byte, v val) ([]byte, error) {
+	switch v.kind {
+	case valNull:
+		return append(b, "null"...), nil
+	case valTrue:
+		return append(b, "true"...), nil
+	case valFalse:
+		return append(b, "false"...), nil
+	case valNumber:
+		if math.IsNaN(v.num) || math.IsInf(v.num, 0) {
+			return nil, fmt.Errorf("gundb: %v is not a valid GUN number", v.num)
+		}
+		return js.AppendNumber(b, v.num), nil
+	case valString:
+		return js.AppendQuote(b, v.str), nil
+	case valLink:
+		return append(js.AppendQuote(append(b, `{"#":`...), v.str), '}'), nil
 	}
 	return nil, errors.New("gundb: missing value")
 }

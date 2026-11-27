@@ -44,6 +44,42 @@ func checkSEA(g graph, skip checked) error {
 	return verifyAll(sigs)
 }
 
+// checkSEAWire is checkSEA for a flat decoded wgraph.
+func checkSEAWire(g wgraph, skip checked) error {
+	sigs, err := checkUnsignedWire(g, skip)
+	if err != nil {
+		return err
+	}
+	return verifyAll(sigs)
+}
+
+// checkUnsignedWire is checkUnsigned for a flat decoded wgraph.
+func checkUnsignedWire(g wgraph, skip checked) ([]fieldRef, error) {
+	var sigs []fieldRef
+	for i := range g {
+		n := &g[i]
+		k := kindOf(n.key)
+		if k == plainSoul {
+			continue // nothing to check
+		}
+		for j := range n.fields {
+			f := &n.fields[j]
+			if skip != nil && skip(n.key, f.key) {
+				continue
+			}
+			v := f.val.toValue()
+			if k.signed(n.key, f.key) {
+				sigs = append(sigs, fieldRef{n.key, f.key, v, f.state, k})
+				continue
+			}
+			if err := k.check(n.key, f.key, v, f.state); err != nil {
+				return nil, fmt.Errorf("%w: %s.%s: %v", ErrUnverified, n.key, f.key, err)
+			}
+		}
+	}
+	return sigs, nil
+}
+
 // checkUnsigned runs every check but signatures, and returns the signed
 // fields whose signatures are still to be verified.
 func checkUnsigned(g graph, skip checked) ([]fieldRef, error) {

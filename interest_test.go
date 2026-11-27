@@ -25,8 +25,8 @@ func offersTo(t *testing.T, db *DB, pid string) map[string]bool {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, m := range msgs {
-				for soul := range m.Put {
+			for i := range msgs {
+				for soul := range msgs[i].materializePut() {
 					offered[soul] = true
 				}
 			}

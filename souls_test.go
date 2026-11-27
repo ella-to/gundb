@@ -132,7 +132,7 @@ func TestSoulLexRepliesAreChunked(t *testing.T) {
 		for _, m := range msgs {
 			if m.Ack == "q1" {
 				chunks++
-				nodes += len(m.Put)
+				nodes += m.putLen()
 				last = len(m.More) == 0
 			}
 		}

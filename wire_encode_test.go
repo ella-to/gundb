@@ -54,7 +54,10 @@ func TestAppendWireMatchesEncodingJSON(t *testing.T) {
 		msgs = append(msgs, &frames[i])
 	}
 	for _, m := range msgs {
-		want, err := marshalWire(m)
+		// Compare against encoding/json (which reads m.Put, not unexported m.wput).
+		ref := *m
+		ref.materializePut()
+		want, err := marshalWire(&ref)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -605,7 +605,7 @@ func TestRelayForwardsToSubscribersOnly(t *testing.T) {
 	}
 	sh := relay.subShard("news")
 	sh.mu.Lock()
-	n := len(sh.subs["news"])
+	n := sh.subs["news"].len()
 	sh.mu.Unlock()
 	if n != 1 {
 		t.Fatalf("news has %d subscribers, want 1", n)
@@ -689,6 +689,7 @@ func TestGetOneField(t *testing.T) {
 		panic("unreachable")
 	}
 	fields := func(m message, soul string) []string {
+		m.materializePut()
 		if m.Put[soul] == nil {
 			return nil
 		}
@@ -698,11 +699,11 @@ func TestGetOneField(t *testing.T) {
 	if got := fields(ask("g1", `{"#":"n",".":"b"}`), "n"); !slices.Equal(got, []string{"b"}) {
 		t.Fatalf("one field: got %v", got)
 	}
-	if m := ask("g2", `{"#":"n",".":"missing"}`); m.Put != nil {
-		t.Fatalf("missing field: got %v", m.Put)
+	if m := ask("g2", `{"#":"n",".":"missing"}`); m.hasPut() {
+		t.Fatalf("missing field: got %v", m.materializePut())
 	}
-	if m := ask("g3", `{"#":"nobody",".":"a"}`); m.Put != nil {
-		t.Fatalf("missing soul: got %v", m.Put)
+	if m := ask("g3", `{"#":"nobody",".":"a"}`); m.hasPut() {
+		t.Fatalf("missing soul: got %v", m.materializePut())
 	}
 	if got := fields(ask("g4", `{"#":"n",".":{">":"b"}}`), "n"); !slices.Equal(got, []string{"b", "c"}) {
 		t.Fatalf("lex on fields: got %v", got)

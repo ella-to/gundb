@@ -165,8 +165,9 @@ type DB struct {
 
 	// mergeMu serialises read-merge-write per soul. HAM merges each node on
 	// its own, so writes to different souls run in parallel (and a store
-	// can sync them to disk together).
-	mergeMu   [256]sync.Mutex
+	// can sync them to disk together). Each lock gets its own cache line so
+	// cores merging different souls never false-share.
+	mergeMu   [256]mergeLockShard
 	mergeSeed maphash.Seed
 
 	peersMu  sync.Mutex
@@ -183,11 +184,13 @@ type DB struct {
 	reqMu   sync.Mutex
 	pending map[string]*request
 
-	interestMu    sync.Mutex
-	interest      map[interestKey]*interest
-	fieldInterest map[string]int       // soul -> how many of its fields are of interest
-	left          map[string]time.Time // PID -> when our last connection with it ended
-	sweeps        atomic.Int64         // sweeps of idle interest so far
+	interestMu     sync.Mutex
+	interest       map[interestKey]*interest
+	interests      atomic.Int64         // len(interest), read without interestMu by touchInterest
+	fieldInterest  map[string]int       // soul -> how many of its fields are of interest
+	fieldInterests atomic.Int64         // len(fieldInterest), read without interestMu
+	left           map[string]time.Time // PID -> when our last connection with it ended
+	sweeps         atomic.Int64         // sweeps of idle interest so far
 
 	watchMu  sync.Mutex
 	watchers map[string]map[*watcher]struct{}
@@ -468,13 +471,18 @@ func (db *DB) connected(ctx context.Context, way PeerMode) bool {
 	}
 }
 
+type mergeLockShard struct {
+	mu sync.Mutex
+	_  [120]byte // a cache line of its own (128 bytes on Apple's cores)
+}
+
 // subShards is how many locks the subscriptions are split over, so that
 // writes to different nodes don't queue on one lock to find who wants them.
 const subShards = 64
 
 type subShard struct {
 	mu   sync.Mutex
-	subs map[string]map[*peer]struct{}
+	subs map[string]*subSet
 	_    [112]byte // a cache line of its own (128 bytes on Apple's cores)
 }
 

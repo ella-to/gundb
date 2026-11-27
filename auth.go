@@ -33,6 +33,22 @@ func (db *DB) allowWrite(p *peer, g graph) error {
 	return nil
 }
 
+// allowWriteWire is allowWrite for a flat decoded wgraph.
+func (db *DB) allowWriteWire(p *peer, g wgraph) error {
+	if db.canWrite == nil || p.trusted() {
+		return nil
+	}
+	for i := range g {
+		n := &g[i]
+		for j := range n.fields {
+			if !db.canWrite(p.rules, n.key, n.fields[j].key) {
+				return fmt.Errorf("%w: may not write %s.%s", ErrForbidden, n.key, n.fields[j].key)
+			}
+		}
+	}
+	return nil
+}
+
 // checksReads reports whether what p reads goes through Options.CanRead.
 func (db *DB) checksReads(p *peer) bool { return db.canRead != nil && !p.trusted() }
 
@@ -65,7 +81,7 @@ func (db *DB) readableNode(p *peer, n *Node) {
 // With wait set it waits while q's queue is full (peer.send), for our own
 // writes; otherwise it never waits (peer.push).
 func (db *DB) sendTo(q *peer, m *message, raw []byte, memo *fanout, wait bool) {
-	if db.checksReads(q) && len(m.Put) > 0 {
+	if db.checksReads(q) && m.putLen() > 0 {
 		if memo == nil {
 			memo = &fanout{}
 		}
@@ -90,7 +106,11 @@ type fanout struct {
 	seen   []byte              // scratch for the bitmask
 }
 
-type soulField struct{ soul, field string }
+type soulField struct {
+	soul, field string
+	nodeIdx     int // index into m.wput when m.Put == nil
+	fieldIdx    int // index into m.wput[nodeIdx].fields when m.Put == nil
+}
 
 // readable is a message as one peer may see it.
 type readable struct {
@@ -101,9 +121,28 @@ type readable struct {
 // view returns m as q may see it.
 func (f *fanout) view(db *DB, q *peer, m *message, raw []byte) readable {
 	if f.fields == nil {
-		for _, soul := range slices.Sorted(maps.Keys(m.Put)) {
-			for _, field := range slices.Sorted(maps.Keys(m.Put[soul].Fields)) {
-				f.fields = append(f.fields, soulField{soul, field})
+		if m.Put != nil {
+			for _, soul := range slices.Sorted(maps.Keys(m.Put)) {
+				for _, field := range slices.Sorted(maps.Keys(m.Put[soul].Fields)) {
+					f.fields = append(f.fields, soulField{soul: soul, field: field})
+				}
+			}
+		} else {
+			total := 0
+			for i := range m.wput {
+				total += len(m.wput[i].fields)
+			}
+			f.fields = make([]soulField, 0, total)
+			for i := range m.wput {
+				n := &m.wput[i]
+				for j := range n.fields {
+					f.fields = append(f.fields, soulField{
+						soul:     n.key,
+						field:    n.fields[j].key,
+						nodeIdx:  i,
+						fieldIdx: j,
+					})
+				}
 			}
 		}
 		f.views = map[string]readable{}
@@ -133,6 +172,29 @@ func (f *fanout) build(db *DB, m *message, raw []byte, kept int) readable {
 	case kept == 0 && m.Ack == "":
 		return readable{none: true} // a put with nothing the peer may see
 	}
+	cp := *m
+	cp.Hash, cp.raw = nil, nil
+	if m.Put == nil {
+		var keep wgraph
+		if kept > 0 {
+			keep = make(wgraph, 0, len(m.wput))
+			lastSrc := -1
+			for i, sf := range f.fields {
+				if f.seen[i/8]&(1<<(i%8)) == 0 {
+					continue
+				}
+				src := &m.wput[sf.nodeIdx]
+				if sf.nodeIdx != lastSrc {
+					keep = append(keep, wnode{key: src.key, soul: src.soul})
+					lastSrc = sf.nodeIdx
+				}
+				dst := &keep[len(keep)-1]
+				dst.fields = append(dst.fields, src.fields[sf.fieldIdx])
+			}
+		}
+		cp.Put, cp.wput, cp.hasWPut = nil, keep, len(keep) > 0
+		return readable{raw: db.encode(&cp)}
+	}
 	keep := graph{}
 	for i, sf := range f.fields {
 		if f.seen[i/8]&(1<<(i%8)) == 0 {
@@ -149,8 +211,7 @@ func (f *fanout) build(db *DB, m *message, raw []byte, kept int) readable {
 			n.States[sf.field] = s
 		}
 	}
-	cp := *m
-	cp.Put, cp.Hash, cp.raw = keep, nil, nil
+	cp.Put, cp.wput, cp.hasWPut = keep, nil, false
 	if len(keep) == 0 {
 		cp.Put = nil
 	}

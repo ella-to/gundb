@@ -283,9 +283,9 @@ func TestCanReadPerUserInFanout(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, m := range got {
-					if m.ID == "m1" {
-						return slices.Sorted(maps.Keys(m.Put))
+				for i := range got {
+					if got[i].ID == "m1" {
+						return slices.Sorted(maps.Keys(got[i].materializePut()))
 					}
 				}
 			case <-time.After(3 * time.Second):

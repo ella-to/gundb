@@ -9,7 +9,6 @@ import (
 	"io"
 	"strconv"
 	"strings"
-	"sync"
 
 	"ella.to/gundb/internal/js"
 )
@@ -37,13 +36,19 @@ type message struct {
 	Sent string          `json:"><,omitempty"` // peers the sender already relayed to
 	More json.RawMessage `json:"%,omitempty"`  // set on every chunk of a reply except the last
 
+	// wput holds the decoded "put" when read by readFrame, in flat
+	// contiguous slices without maps or boxed Values. hasWPut distinguishes
+	// an explicit empty "put":{} from an absent/null "put".
+	wput    wgraph
+	hasWPut bool
+
 	// raw is the message as it was received, while it is unchanged: it
 	// is passed on as it is instead of being encoded again.
 	raw []byte
 }
 
 func (m *message) empty() bool {
-	return m.ID == "" && m.Ack == "" && m.Dam == "" && m.Put == nil && m.Get == nil
+	return m.ID == "" && m.Ack == "" && m.Dam == "" && !m.hasPut() && m.Get == nil
 }
 
 // errText returns the "err" field as text, or "" if there is none.
@@ -232,23 +237,37 @@ var heartbeat = []byte("[]")
 // Each message keeps the bytes it was received as (message.raw), slices of
 // data, to be passed on as they are.
 func readFrame(data []byte) ([]message, error) {
+	return readFrameInto(nil, data)
+}
+
+// readFrameInto decodes one wire frame, appending messages to dst so
+// callers like peer.readLoop can reuse the slice across frames.
+func readFrameInto(dst []message, data []byte) ([]message, error) {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 {
-		return nil, nil
+		return dst[:0], nil
 	}
-	dec := decoders.Get().(*jsontext.Decoder)
-	defer decoders.Put(dec)
+	pd := decoders.Get().(*pooledDecoder)
+	pd.buf = *bytes.NewBuffer(data)
+	dec := pd.dec
 	// A bytes.Buffer is parsed in place, without copying it.
-	dec.Reset(bytes.NewBuffer(data), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	dec.Reset(&pd.buf, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	defer func() {
+		pd.buf = bytes.Buffer{} // release reference to data
+		if cap(pd.scratch) > 4096 {
+			pd.scratch = nil
+		}
+		decoders.Put(pd)
+	}()
 	switch data[0] {
 	case '[':
 		if _, err := dec.ReadToken(); err != nil {
 			return nil, fmt.Errorf("gundb: bad batch: %w", err)
 		}
-		var msgs []message
+		msgs := dst[:0]
 		var errs []error
 		for dec.PeekKind() != ']' {
-			m, err := readMessage(dec, data)
+			m, err := readMessage(dec, pd, data)
 			if err != nil {
 				// Skip the rest of the bad message; JSON that is not well
 				// formed drops the whole frame.
@@ -273,7 +292,7 @@ func readFrame(data []byte) ([]message, error) {
 		}
 		return msgs, errors.Join(errs...)
 	case '{':
-		m, err := readMessage(dec, data)
+		m, err := readMessage(dec, pd, data)
 		if err == nil {
 			if _, end := dec.ReadToken(); end != io.EOF {
 				err = errors.New("gundb: trailing data")
@@ -282,14 +301,16 @@ func readFrame(data []byte) ([]message, error) {
 		if err != nil {
 			return nil, err
 		}
+		if cap(dst) >= 1 {
+			msgs := dst[:1]
+			msgs[0] = m
+			return msgs, nil
+		}
 		return []message{m}, nil
 	default:
 		return nil, fmt.Errorf("gundb: bad frame starting with %q", data[0])
 	}
 }
-
-// decoders are reused across frames, as encoding/json reuses its own.
-var decoders = sync.Pool{New: func() any { return jsontext.NewDecoder(bytes.NewBuffer(nil)) }}
 
 // isSyntax reports whether err means the JSON is not well formed.
 func isSyntax(err error) bool {
@@ -300,7 +321,7 @@ func isSyntax(err error) bool {
 // readMessage reads one message object from dec, which reads data. It
 // accepts what json.Unmarshal into message accepted, with field names
 // matched exactly.
-func readMessage(dec *jsontext.Decoder, data []byte) (message, error) {
+func readMessage(dec *jsontext.Decoder, pd *pooledDecoder, data []byte) (message, error) {
 	var m message
 	start := dec.InputOffset()
 	switch dec.PeekKind() {
@@ -318,50 +339,54 @@ func readMessage(dec *jsontext.Decoder, data []byte) (message, error) {
 		return m, err
 	}
 	for dec.PeekKind() != '}' {
-		name, err := dec.ReadToken()
+		rawKey, err := readRawString(dec, &pd.scratch)
 		if err != nil {
 			return m, err
 		}
-		switch key := name.String(); key {
-		case "#", "@", "dam", "pid", "><":
-			s, err := readString(dec)
-			if err != nil {
-				return m, fmt.Errorf("gundb: message %q: %w", key, err)
+		switch string(rawKey) {
+		case "#":
+			if err = readStringInto(&m.ID, dec, pd); err != nil {
+				return m, fmt.Errorf("gundb: message \"#\": %w", err)
 			}
-			switch key {
-			case "#":
-				m.ID = s
-			case "@":
-				m.Ack = s
-			case "dam":
-				m.Dam = s
-			case "pid":
-				m.PID = s
-			default:
-				m.Sent = s
+		case "@":
+			if err = readStringInto(&m.Ack, dec, pd); err != nil {
+				return m, fmt.Errorf("gundb: message \"@\": %w", err)
+			}
+		case "dam":
+			if err = readStringInto(&m.Dam, dec, pd); err != nil {
+				return m, fmt.Errorf("gundb: message \"dam\": %w", err)
+			}
+		case "pid":
+			if err = readStringInto(&m.PID, dec, pd); err != nil {
+				return m, fmt.Errorf("gundb: message \"pid\": %w", err)
+			}
+		case "><":
+			if err = readStringInto(&m.Sent, dec, pd); err != nil {
+				return m, fmt.Errorf("gundb: message \"><\": %w", err)
 			}
 		case "put":
-			if m.Put, err = readGraph(dec); err != nil {
+			if m.wput, m.hasWPut, err = readWGraph(dec, pd); err != nil {
 				return m, err
 			}
 		case "get":
-			if m.Get, err = readGet(dec, data); err != nil {
+			if m.Get, err = readGet(dec, pd, data); err != nil {
 				return m, err
 			}
-		case "ok", "err", "##", "%":
-			raw, err := readRaw(dec, data)
-			if err != nil {
+		case "ok":
+			if m.OK, err = readRaw(dec, data); err != nil {
 				return m, err
 			}
-			switch key {
-			case "ok":
-				m.OK = raw
-			case "err":
-				m.Err = raw
-			case "##":
-				m.Hash = raw
-			default:
-				m.More = raw
+		case "err":
+			if m.Err, err = readRaw(dec, data); err != nil {
+				return m, err
+			}
+		case "##":
+			if m.Hash, err = readRaw(dec, data); err != nil {
+				return m, err
+			}
+		case "%":
+			if m.More, err = readRaw(dec, data); err != nil {
+				return m, err
 			}
 		default:
 			if err := dec.SkipValue(); err != nil {
@@ -377,15 +402,39 @@ func readMessage(dec *jsontext.Decoder, data []byte) (message, error) {
 	return m, nil
 }
 
-// readString reads a string, or null as "".
-func readString(dec *jsontext.Decoder) (string, error) {
+// readStringInto reads a string into *dst; null leaves *dst unchanged,
+// matching encoding/json.
+func readStringInto(dst *string, dec *jsontext.Decoder, pd *pooledDecoder) error {
 	switch dec.PeekKind() {
-	case '"', 'n':
-		tok, err := dec.ReadToken()
-		if err != nil || tok.Kind() == 'n' {
+	case '"':
+		raw, err := readRawString(dec, &pd.scratch)
+		if err != nil {
+			return err
+		}
+		*dst = string(raw)
+		return nil
+	case 'n':
+		_, err := dec.ReadToken()
+		return err
+	}
+	if err := dec.SkipValue(); err != nil {
+		return err
+	}
+	return errors.New("not a string")
+}
+
+// readString reads a string, or null as "".
+func readString(dec *jsontext.Decoder, pd *pooledDecoder) (string, error) {
+	switch dec.PeekKind() {
+	case '"':
+		raw, err := readRawString(dec, &pd.scratch)
+		if err != nil {
 			return "", err
 		}
-		return tok.String(), nil
+		return string(raw), nil
+	case 'n':
+		_, err := dec.ReadToken()
+		return "", err
 	}
 	if err := dec.SkipValue(); err != nil {
 		return "", err
@@ -403,49 +452,9 @@ func readRaw(dec *jsontext.Decoder, data []byte) (json.RawMessage, error) {
 	return json.RawMessage(raw), nil
 }
 
-// readGraph reads a put's {soul: node, ...}, or null.
-func readGraph(dec *jsontext.Decoder) (graph, error) {
-	switch dec.PeekKind() {
-	case 'n':
-		_, err := dec.ReadToken()
-		return nil, err
-	case '{':
-	default:
-		if err := dec.SkipValue(); err != nil {
-			return nil, err
-		}
-		return nil, errors.New("gundb: put is not an object")
-	}
-	if _, err := dec.ReadToken(); err != nil {
-		return nil, err
-	}
-	g := graph{}
-	for dec.PeekKind() != '}' {
-		name, err := dec.ReadToken()
-		if err != nil {
-			return nil, err
-		}
-		soul := name.String()
-		if dec.PeekKind() == 'n' {
-			if _, err := dec.ReadToken(); err != nil {
-				return nil, err
-			}
-			g[soul] = nil // refused by check, like the reference
-			continue
-		}
-		n := new(Node)
-		if err := n.UnmarshalJSONFrom(dec); err != nil {
-			return nil, err
-		}
-		g[soul] = n
-	}
-	_, err := dec.ReadToken()
-	return g, err
-}
-
 // readGet reads a get's {"#": soul, ".": key}, or null. Either may be a
 // LEX object instead; the get's JSON is kept, to pass it on unchanged.
-func readGet(dec *jsontext.Decoder, data []byte) (*getQuery, error) {
+func readGet(dec *jsontext.Decoder, pd *pooledDecoder, data []byte) (*getQuery, error) {
 	start := dec.InputOffset()
 	switch dec.PeekKind() {
 	case 'n':
@@ -463,59 +472,62 @@ func readGet(dec *jsontext.Decoder, data []byte) (*getQuery, error) {
 	}
 	q := &getQuery{}
 	for dec.PeekKind() != '}' {
-		name, err := dec.ReadToken()
+		rawKey, err := readRawString(dec, &pd.scratch)
 		if err != nil {
 			return nil, err
 		}
-		switch name.String() {
-		case "#": // the last "#" counts
-			q.Soul, q.SoulLex = "", nil
-			switch dec.PeekKind() {
-			case '"':
-				tok, err := dec.ReadToken()
-				if err != nil {
-					return nil, err
+		if len(rawKey) == 1 {
+			switch rawKey[0] {
+			case '#': // the last "#" counts
+				q.Soul, q.SoulLex = "", nil
+				switch dec.PeekKind() {
+				case '"':
+					rawSoul, err := readRawString(dec, &pd.scratch)
+					if err != nil {
+						return nil, err
+					}
+					q.Soul = string(rawSoul)
+				case '{':
+					raw, err := dec.ReadValue()
+					if err != nil {
+						return nil, err
+					}
+					var l lex
+					switch {
+					case json.Unmarshal(raw, &l) != nil: // not a soul; answered as not found
+					case l.Eq != nil:
+						q.Soul = *l.Eq
+					default:
+						q.SoulLex = &l
+					}
+				default: // not a soul; answered as not found
+					if err := dec.SkipValue(); err != nil {
+						return nil, err
+					}
 				}
-				q.Soul = tok.String()
-			case '{':
-				raw, err := dec.ReadValue()
-				if err != nil {
-					return nil, err
-				}
-				var l lex
-				switch {
-				case json.Unmarshal(raw, &l) != nil: // not a soul; answered as not found
-				case l.Eq != nil:
-					q.Soul = *l.Eq
+				continue
+			case '.':
+				q.Key, q.KeyLex = "", nil
+				switch dec.PeekKind() {
+				case '"', 'n':
+					if q.Key, err = readString(dec, pd); err != nil {
+						return nil, err
+					}
 				default:
-					q.SoulLex = &l
+					raw, err := dec.ReadValue()
+					if err != nil {
+						return nil, err
+					}
+					q.KeyLex = new(lex)
+					if err := json.Unmarshal(raw, q.KeyLex); err != nil {
+						return nil, fmt.Errorf("gundb: get key: %w", err)
+					}
 				}
-			default: // not a soul; answered as not found
-				if err := dec.SkipValue(); err != nil {
-					return nil, err
-				}
+				continue
 			}
-		case ".":
-			q.Key, q.KeyLex = "", nil
-			switch dec.PeekKind() {
-			case '"', 'n':
-				if q.Key, err = readString(dec); err != nil {
-					return nil, err
-				}
-			default:
-				raw, err := dec.ReadValue()
-				if err != nil {
-					return nil, err
-				}
-				q.KeyLex = new(lex)
-				if err := json.Unmarshal(raw, q.KeyLex); err != nil {
-					return nil, fmt.Errorf("gundb: get key: %w", err)
-				}
-			}
-		default:
-			if err := dec.SkipValue(); err != nil {
-				return nil, err
-			}
+		}
+		if err := dec.SkipValue(); err != nil {
+			return nil, err
 		}
 	}
 	if _, err := dec.ReadToken(); err != nil {

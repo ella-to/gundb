@@ -44,6 +44,7 @@ func BenchmarkEncodePut(b *testing.B) {
 		b.Fatal(err)
 	}
 	m := &msgs[0]
+	m.materializePut()
 	b.ReportAllocs()
 	for b.Loop() {
 		if _, err := marshalWire(m); err != nil {

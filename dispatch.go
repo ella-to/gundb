@@ -63,7 +63,7 @@ func (db *DB) handleIn(p *peer, m *message, f *frameSync) {
 	case m.Ack != "":
 		db.handleAck(p, m, f)
 	default:
-		if m.Put != nil {
+		if m.hasPut() {
 			db.handlePut(p, m, f)
 		}
 		if m.Get != nil {
@@ -91,35 +91,52 @@ func (db *DB) handleDam(p *peer, m *message) {
 }
 
 func (db *DB) handleAck(p *peer, m *message, f *frameSync) {
-	if len(m.Put) > 0 && !p.reads() {
-		m.Put, m.raw = nil, nil // a peer we only write to: its data never comes in
+	if m.putLen() > 0 && !p.reads() {
+		m.Put, m.wput, m.hasWPut, m.raw = nil, nil, false, nil // a peer we only write to: its data never comes in
 	}
-	if len(m.Put) > 0 {
+	if m.putLen() > 0 {
 		// Data answering a get counts as a write by whoever sent it, and is
 		// dropped, not relayed, if SEA rejects it. Data we pass on is
 		// verified whole; data for us only where it is newer than ours
 		// (see applyFrom).
 		skip := checked(nil)
-		err := db.allowWrite(p, m.Put)
-		if err == nil && db.relaysReply(p, m) {
-			err, skip = checkSEA(m.Put, nil), allChecked
-		}
-		if err == nil {
-			if err = m.Put.check(); err != nil {
-				db.log.Debug("gundb: bad reply", "peer", p.conn.RemoteAddr(), "err", err)
-				err = nil // answered as found, like the reference, but not stored
-			} else if _, _, err = db.applyFrom(db.ctx, m.Put, skip, !p.trusted(), f); err != nil && !errors.Is(err, ErrUnverified) {
-				db.log.Warn("gundb: store failed", "err", err)
-				err = nil
+		var err error
+		if m.Put == nil {
+			err = db.allowWriteWire(p, m.wput)
+			if err == nil && db.relaysReply(p, m) {
+				err, skip = checkSEAWire(m.wput, nil), allChecked
+			}
+			if err == nil {
+				if err = m.wput.check(); err != nil {
+					db.log.Debug("gundb: bad reply", "peer", p.conn.RemoteAddr(), "err", err)
+					err = nil // answered as found, like the reference, but not stored
+				} else if _, _, _, err = db.applyFromWire(db.ctx, m.wput, skip, !p.trusted(), f); err != nil && !errors.Is(err, ErrUnverified) {
+					db.log.Warn("gundb: store failed", "err", err)
+					err = nil
+				}
+			}
+		} else {
+			err = db.allowWrite(p, m.Put)
+			if err == nil && db.relaysReply(p, m) {
+				err, skip = checkSEA(m.Put, nil), allChecked
+			}
+			if err == nil {
+				if err = m.Put.check(); err != nil {
+					db.log.Debug("gundb: bad reply", "peer", p.conn.RemoteAddr(), "err", err)
+					err = nil // answered as found, like the reference, but not stored
+				} else if _, _, _, err = db.applyFrom(db.ctx, m.Put, skip, !p.trusted(), f); err != nil && !errors.Is(err, ErrUnverified) {
+					db.log.Warn("gundb: store failed", "err", err)
+					err = nil
+				}
 			}
 		}
 		if err != nil {
 			db.log.Debug("gundb: dropped reply", "peer", p.conn.RemoteAddr(), "err", err)
-			m.Put, m.raw = nil, nil
+			m.Put, m.wput, m.hasWPut, m.raw = nil, nil, false, nil
 		}
 	}
 	if r := db.answer(p, m); r != nil {
-		if r.to != nil && len(m.Put) > 0 { // data for a get we are relaying
+		if r.to != nil && m.putLen() > 0 { // data for a get we are relaying
 			db.sendTo(r.to, m, db.wire(m), nil, false)
 		}
 		return
@@ -137,52 +154,85 @@ func (db *DB) handlePut(p *peer, m *message, f *frameSync) {
 		db.log.Debug("gundb: dropped a put from a write-only peer", "peer", p.conn.RemoteAddr())
 		return
 	}
-	if err := m.Put.check(); err != nil {
-		db.reply(p, &message{Ack: m.ID, Err: errJSON(err)})
-		return
+	var (
+		changed      graph
+		changedSouls []string
+		stale        bool
+		err          error
+	)
+	if m.Put == nil {
+		if err = m.wput.check(); err != nil {
+			db.reply(p, &message{Ack: m.ID, Err: errJSON(err)})
+			return
+		}
+		if err = db.allowWriteWire(p, m.wput); err != nil {
+			db.reply(p, &message{Ack: m.ID, Err: errJSON(err)})
+			return
+		}
+		changed, changedSouls, stale, err = db.applyFromWire(db.ctx, m.wput, nil, !p.trusted(), f)
+	} else {
+		if err = m.Put.check(); err != nil {
+			db.reply(p, &message{Ack: m.ID, Err: errJSON(err)})
+			return
+		}
+		if err = db.allowWrite(p, m.Put); err != nil {
+			db.reply(p, &message{Ack: m.ID, Err: errJSON(err)})
+			return
+		}
+		changed, changedSouls, stale, err = db.applyFrom(db.ctx, m.Put, nil, !p.trusted(), f)
 	}
-	if err := db.allowWrite(p, m.Put); err != nil {
-		db.reply(p, &message{Ack: m.ID, Err: errJSON(err)})
-		return
-	}
-	changed, stale, err := db.applyFrom(db.ctx, m.Put, nil, !p.trusted(), f)
 	if err != nil {
 		db.reply(p, &message{Ack: m.ID, Err: errJSON(err)})
 		return
 	}
 	// The ack, and passing the write on, wait until it is durable.
 	if f.need {
-		f.after = append(f.after, func(err error) { db.putDone(p, m, changed, stale, err) })
+		// Note: changedSouls may be backed by a stack array in applyFrom/applyFromWire,
+		// so copy it if deferred past the current call.
+		soulsCopy := slices.Clone(changedSouls)
+		f.after = append(f.after, func(err error) { db.putDone(p, m, changed, soulsCopy, stale, err) })
 		return
 	}
-	db.putDone(p, m, changed, stale, nil)
+	db.putDone(p, m, changed, changedSouls, stale, nil)
 }
 
 // putDone acks the put m from p, once it is durable, and passes on what
 // it changed.
-func (db *DB) putDone(p *peer, m *message, changed graph, stale bool, err error) {
+func (db *DB) putDone(p *peer, m *message, changed graph, changedSouls []string, stale bool, err error) {
 	if err != nil {
 		db.reply(p, &message{Ack: m.ID, Err: errJSON(err)})
 		return
 	}
-	db.reply(p, &message{Ack: m.ID, OK: okAck})
-	if len(changed) == 0 {
+	db.replyAck(p, m.ID)
+	if len(changedSouls) == 0 {
 		return
 	}
 	if stale {
 		// Some signed fields lost HAM unverified: pass on only what won,
 		// which was verified, never data that might be forged.
 		cp := *m
-		cp.Put, cp.Hash, cp.raw = changed, nil, nil
+		cp.Put, cp.wput, cp.hasWPut, cp.Hash, cp.raw = changed, nil, false, nil, nil
 		m = &cp
 	}
 	raw := db.wire(m)
-	memo := &fanout{}
-	for _, q := range db.recipients(changed) {
-		if q != p && !m.sentToPeer(q) {
-			db.sendTo(q, m, raw, memo, false)
+	pp := peerSlicePool.Get().(*[]*peer)
+	recs := db.recipientsSoulsInto((*pp)[:0], changedSouls)
+	if len(recs) > 0 {
+		var memo *fanout
+		if db.canRead != nil {
+			memo = &fanout{}
 		}
+		for _, q := range recs {
+			if q != p && !m.sentToPeer(q) {
+				db.sendTo(q, m, raw, memo, false)
+			}
+		}
+		clear(recs)
 	}
+	if cap(recs) <= 4096 {
+		*pp = recs[:0]
+	}
+	peerSlicePool.Put(pp)
 	db.queueForAway(raw)
 }
 
@@ -207,8 +257,14 @@ func (db *DB) handleGet(p *peer, m *message) {
 		return
 	}
 	p.want(q.Soul)
-	if ms, ok := db.store.(*memoryStore); ok && !db.checksReads(p) && db.replyFromStore(p, m, ms) {
-		return
+	if ms, ok := db.store.(*memoryStore); ok && !db.checksReads(p) {
+		if db.replyFromStore(p, m, ms) {
+			return
+		}
+		if fields := ms.snapshotFields(q.Soul, q); len(fields) > nodeChunk {
+			db.replyChunksFromFields(p, m.ID, q.Soul, fields)
+			return
+		}
 	}
 	var n *Node
 	var err error
@@ -247,11 +303,13 @@ func (db *DB) handleGet(p *peer, m *message) {
 // Only for peers with no read rules: CanRead must not run under the
 // store's lock, since it may read the DB itself.
 func (db *DB) replyFromStore(p *peer, m *message, ms *memoryStore) bool {
-	id := randomID(9)
+	var idBuf [9]byte
+	fillRandomID(idBuf[:])
 	bp := encodeBufs.Get().(*[]byte)
 	defer encodeBufs.Put(bp)
-	b := append((*bp)[:0], `{"#":`...)
-	b = append(js.AppendQuote(b, id), `,"@":`...)
+	b := append((*bp)[:0], `{"#":"`...)
+	b = append(b, idBuf[:]...)
+	b = append(b, `","@":`...)
 	b = append(js.AppendQuote(b, m.ID), `,"put":{`...)
 	b = append(js.AppendQuote(b, m.Get.Soul), ':')
 	b, fields := ms.appendNode(b, m.Get.Soul, m.Get)
@@ -265,7 +323,7 @@ func (db *DB) replyFromStore(p *peer, m *message, ms *memoryStore) bool {
 		db.relayGet(p, m)
 		return true
 	}
-	db.dup.track(id, nil)
+	db.dup.trackBytes(idBuf[:], nil)
 	p.send(bytes.Clone(append(b, "}}"...)))
 	return true
 }
@@ -279,12 +337,14 @@ const nodeChunk = 1000
 // all but the last marked "%", each written straight from n.
 func (db *DB) replyChunks(p *peer, ack string, n *Node) {
 	keys := keysOf(n.Fields, false)
+	var idBuf [9]byte
 	for i := 0; i < len(keys); i += nodeChunk {
 		part := keys[i:min(i+nodeChunk, len(keys))]
-		id := randomID(9)
-		db.dup.track(id, nil)
-		b := append(make([]byte, 0, 64+len(part)*48), `{"#":`...)
-		b = append(js.AppendQuote(b, id), `,"@":`...)
+		fillRandomID(idBuf[:])
+		db.dup.trackBytes(idBuf[:], nil)
+		b := append(make([]byte, 0, 64+len(part)*48), `{"#":"`...)
+		b = append(b, idBuf[:]...)
+		b = append(b, `","@":`...)
 		b = append(js.AppendQuote(b, ack), `,"put":{`...)
 		b = append(js.AppendQuote(b, n.Soul), ':')
 		b, err := n.appendKeysJSON(b, part)
@@ -294,6 +354,47 @@ func (db *DB) replyChunks(p *peer, ack string, n *Node) {
 		}
 		b = append(b, '}')
 		if i+nodeChunk < len(keys) {
+			b = append(b, `,"%":1`...)
+		}
+		p.send(append(b, '}'))
+	}
+}
+
+// replyChunksFromFields is replyChunks encoding directly from a flat slice
+// of memField without building intermediate Node maps.
+func (db *DB) replyChunksFromFields(p *peer, ack, soul string, fields []memField) {
+	var idBuf [9]byte
+	for i := 0; i < len(fields); i += nodeChunk {
+		part := fields[i:min(i+nodeChunk, len(fields))]
+		fillRandomID(idBuf[:])
+		db.dup.trackBytes(idBuf[:], nil)
+		b := append(make([]byte, 0, 96+len(soul)*2+len(part)*64), `{"#":"`...)
+		b = append(b, idBuf[:]...)
+		b = append(b, `","@":`...)
+		b = append(js.AppendQuote(b, ack), `,"put":{`...)
+		b = append(js.AppendQuote(b, soul), `:{"_":{"#":`...)
+		b = js.AppendQuote(b, soul)
+		b = append(b, `,">":{`...)
+		for j := range part {
+			if j > 0 {
+				b = append(b, ',')
+			}
+			f := &part[j]
+			b = append(js.AppendQuote(b, f.key), ':')
+			b = js.AppendNumber(b, f.state)
+		}
+		b = append(b, "}}"...)
+		for j := range part {
+			f := &part[j]
+			b = append(js.AppendQuote(append(b, ','), f.key), ':')
+			var err error
+			if b, err = appendVal(b, f.val); err != nil {
+				db.log.Error("gundb: encode failed", "err", err)
+				return
+			}
+		}
+		b = append(b, "}}"...)
+		if i+nodeChunk < len(fields) {
 			b = append(b, `,"%":1`...)
 		}
 		p.send(append(b, '}'))
@@ -393,7 +494,8 @@ func (db *DB) relayGet(p *peer, m *message) {
 		db.reply(p, &message{Ack: m.ID})
 		return
 	}
-	r := db.newRequest(m.ID, false, others)
+	id := m.ID
+	r := db.newRequest(id, false, others)
 	r.to = p
 	// No goroutine waits for the answers: whichever comes first of the
 	// last answer, the timeout and Close finishes the request.
@@ -407,12 +509,12 @@ func (db *DB) relayGet(p *peer, m *message) {
 			db.reqMu.Unlock()
 			t.Stop()
 			cancel()
-			db.endRequest(m.ID)
+			db.endRequest(id)
 			db.reqMu.Lock()
 			found := r.found
 			db.reqMu.Unlock()
 			if !found {
-				db.reply(p, &message{Ack: m.ID})
+				db.reply(p, &message{Ack: id})
 			}
 		})
 	}
@@ -441,9 +543,11 @@ func (db *DB) askFor(q *getQuery) []*peer {
 	sh := db.subShard(q.Soul)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	for s := range sh.subs[q.Soul] {
-		if s.origin == nil && !slices.Contains(out, s) { // dialled peers are in out already
-			out = append(out, s)
+	if s := sh.subs[q.Soul]; s != nil {
+		for _, peer := range s.peers {
+			if peer.origin == nil && !slices.Contains(out, peer) { // dialled peers are in out already
+				out = append(out, peer)
+			}
 		}
 	}
 	return out
@@ -467,6 +571,30 @@ func (db *DB) reply(p *peer, m *message) {
 	m.ID = randomID(9)
 	db.dup.track(m.ID, nil)
 	p.send(db.encode(m))
+}
+
+// replyAck sends a standard ok ack for ack directly from a pooled buffer,
+// without allocating a message struct or a string for the generated ID.
+func (db *DB) replyAck(p *peer, ack string) {
+	var idBuf [9]byte
+	fillRandomID(idBuf[:])
+	db.dup.trackBytes(idBuf[:], nil)
+	bp := encodeBufs.Get().(*[]byte)
+	b := append((*bp)[:0], `{"#":"`...)
+	b = append(b, idBuf[:]...)
+	if ack != "" {
+		b = append(b, `","@":`...)
+		b = js.AppendQuote(b, ack)
+		b = append(b, `,"ok":{"":1}}`...)
+	} else {
+		b = append(b, `","ok":{"":1}}`...)
+	}
+	out := bytes.Clone(b)
+	if cap(b) <= maxPooledEncode {
+		*bp = b
+	}
+	encodeBufs.Put(bp)
+	p.send(out)
 }
 
 // wire returns m as it goes on the wire: as it was received if it is
