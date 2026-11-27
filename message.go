@@ -243,6 +243,9 @@ func readFrame(data []byte) ([]message, error) {
 // readFrameInto decodes one wire frame, appending messages to dst so
 // callers like peer.readLoop can reuse the slice across frames.
 func readFrameInto(dst []message, data []byte) ([]message, error) {
+	if msgs, ok := fastReadFrameInto(dst, data); ok {
+		return msgs, nil
+	}
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 {
 		return dst[:0], nil
