@@ -50,3 +50,27 @@ func ham(machine, incomingState, currentState float64, incoming, current Value) 
 		return hamIncoming
 	}
 }
+
+// hamVal is ham for flat unboxed values, taking math.Floor(machine)+1
+// precomputed once per merge batch.
+func hamVal(machineFloor1, incomingState, currentState float64, incoming, current val) hamResult {
+	switch {
+	case incomingState >= machineFloor1:
+		return hamDefer
+	case incomingState < currentState:
+		return hamHistorical
+	case incomingState > currentState:
+		return hamIncoming
+	}
+	if incoming.equal(current) {
+		return hamSame
+	}
+	switch c := jsCompare(incoming.lexical(), current.lexical()); {
+	case c == 0:
+		return hamSame
+	case c < 0:
+		return hamCurrent
+	default:
+		return hamIncoming
+	}
+}

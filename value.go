@@ -64,6 +64,104 @@ func (s String) MarshalJSON() ([]byte, error) { return []byte(jsQuote(string(s))
 
 func (l Link) MarshalJSON() ([]byte, error) { return []byte(`{"#":` + jsQuote(l.Soul) + `}`), nil }
 
+// valKind discriminates the unboxed value stored in val.
+type valKind uint8
+
+const (
+	valNone valKind = iota
+	valNull
+	valFalse
+	valTrue
+	valNumber
+	valString
+	valLink
+)
+
+// val is a flat, unboxed GUN leaf value used on hot paths (wire decoding,
+// in-memory storage, HAM merging, and wire encoding) to avoid interface
+// boxing allocations and keep field data contiguous in memory.
+type val struct {
+	str  string  // valString text, or valLink soul
+	num  float64 // valNumber value
+	kind valKind
+}
+
+func fromValue(v Value) val {
+	switch x := v.(type) {
+	case Null:
+		return val{kind: valNull}
+	case Bool:
+		if x {
+			return val{kind: valTrue}
+		}
+		return val{kind: valFalse}
+	case Number:
+		return val{kind: valNumber, num: float64(x)}
+	case String:
+		return val{kind: valString, str: string(x)}
+	case Link:
+		return val{kind: valLink, str: x.Soul}
+	}
+	return val{}
+}
+
+func (v val) toValue() Value {
+	switch v.kind {
+	case valNull:
+		return Null{}
+	case valFalse:
+		return Bool(false)
+	case valTrue:
+		return Bool(true)
+	case valNumber:
+		return Number(v.num)
+	case valString:
+		return String(v.str)
+	case valLink:
+		return Link{Soul: v.str}
+	}
+	return nil
+}
+
+func (a val) equal(b val) bool {
+	if a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case valNumber:
+		return a.num == b.num
+	case valString, valLink:
+		return a.str == b.str
+	}
+	return true
+}
+
+func (v val) lexical() string {
+	switch v.kind {
+	case valNull:
+		return "null"
+	case valFalse:
+		return "false"
+	case valTrue:
+		return "true"
+	case valNumber:
+		return jsonNumber(v.num)
+	case valString:
+		return jsQuote(v.str)
+	case valLink:
+		return `{"#":` + jsQuote(v.str) + `}`
+	}
+	return ""
+}
+
+func (v val) isDeleted() bool {
+	return v.kind == valNull || (v.kind == valString && len(v.str) >= len(signedNull) && v.str[:len(signedNull)] == signedNull)
+}
+
+func (v val) isLive() bool {
+	return v.kind != valNone && !v.isDeleted()
+}
+
 // lexical returns JSON.stringify(v), the string HAM compares to break ties
 // between two writes that carry the same state. nil (an absent value)
 // stringifies to "" just like undefined does in the reference.
